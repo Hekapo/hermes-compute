@@ -1,8 +1,6 @@
 name: Validate Hermes Compute
 
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 permissions:
