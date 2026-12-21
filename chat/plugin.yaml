@@ -1,0 +1,3 @@
+name: hermes-compute
+version: 0.1.0
+description: "Submit an owner-approved Compute recipe and check its dedicated queue. No remote command input."

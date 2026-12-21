@@ -1,0 +1,10 @@
+{
+  "name": "hermes-compute",
+  "label": "Compute",
+  "description": "Очередь разрешённых заданий",
+  "version": "0.1.0",
+  "tab": {
+    "hidden": true
+  },
+  "api": "plugin_api.py"
+}
