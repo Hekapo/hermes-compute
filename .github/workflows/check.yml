@@ -1,0 +1,49 @@
+name: Validate Hermes Compute
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.14"
+      - name: Check publication scope, privacy, syntax and local links
+        run: python3 -IB scripts/check_repository.py
+      - name: Unit tests and command-line integration
+        run: |
+          python3 -B -m unittest discover -s tests/unit -t tests -q
+          python3 -B -m unittest discover -s tests -p test_cli.py -q
+      - name: Install package and verify standalone bundles outside checkout
+        run: |
+          set -eu
+          umask 077
+          out=$(mktemp -d "$RUNNER_TEMP/compute.XXXXXXXX")
+          python3 -m venv "$out/env"
+          "$out/env/bin/python" -m pip install --no-deps .
+          python3 -ISB scripts/hermes-compute.py bundle "$out/source.pyz"
+          python3 -ISB scripts/hermes-compute.py bundle-receiver "$out/source-receiver.pyz"
+          cd "$out"
+          env/bin/python -Im pip check
+          env/bin/python -IB -m hermes_compute --help
+          env/bin/hermes-compute bundle worker.pyz
+          env/bin/hermes-compute bundle-receiver receiver.pyz
+          cmp source.pyz worker.pyz
+          cmp source-receiver.pyz receiver.pyz
+          python3 -Im zipfile -t worker.pyz
+          python3 -Im zipfile -t receiver.pyz
+          sha256sum worker.pyz receiver.pyz
