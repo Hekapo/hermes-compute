@@ -72,8 +72,10 @@ class Client:
             conn.sock.connect((peer["address"], peer["port"]))
             if payload is None:
                 conn.request("GET", path, headers=headers)
-            else:
-                headers.update({"Idempotency-Key": attempt, "Content-Type": "application/json"})
+            if payload is not None:
+                if attempt is not None:
+                    headers["Idempotency-Key"] = attempt
+                headers["Content-Type"] = "application/json"
                 conn.request("POST", path, json.dumps(payload).encode(), headers)
             response = conn.getresponse()
             require(response.status == (200 if payload is None else 202), "agent request refused")
@@ -90,14 +92,22 @@ class Client:
         require(type(rows) is list and all(row["enabled"] is False for row in rows),
                 "agent tools enabled")
 
-    def start(self, text, attempt):
+    def start(self, text, attempt, session_id=None):
         # Unlike peer dm, never reuse the canonical Bot Chat across projects.
         require(ID.fullmatch(attempt), "invalid attempt")
-        return self._request("/v1/runs", payload={"input": text}, attempt=attempt)
+        payload = {"input": text}
+        if session_id is not None:
+            require(re.fullmatch(r"compute-[a-z0-9-]{1,48}", session_id), "invalid agent session")
+            payload["session_id"] = session_id
+        return self._request("/v1/runs", payload=payload, attempt=attempt)
 
     def status(self, run_id):
         require(RUN.fullmatch(run_id), "invalid agent run")
         return self._request("/v1/runs/" + run_id)
+
+    def stop(self, run_id):
+        require(RUN.fullmatch(run_id), "invalid agent run")
+        return self._request("/v1/runs/" + run_id + "/stop", payload={})
 
 
 def prepare(rule, claim, device):
