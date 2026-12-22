@@ -264,7 +264,7 @@ def execute(root, job, *, sync_device=None):
             from hermes_compute.repository import repo_view
             spec=dict(rule,include=sorted(files.hashes)) if whole else rule
             view = stack.enter_context(repo_view.attempt(root, spec, attempt, files, job['base_commit']))
-        with compute.connect(dev, route, time.monotonic() + (420 if whole else 20 if sync_device else 205)) as (writer, reader, _):
+        with compute.connect(dev, route, time.monotonic() + (900 if whole else 20 if sync_device else 205)) as (writer, reader, _):
             if whole:
                 receipt,names,details=source_channel.controller(writer,reader,guard,view,rule,job,files,dev,stamp)
             elif virtual:

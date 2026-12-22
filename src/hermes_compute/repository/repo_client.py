@@ -89,7 +89,7 @@ def channel(incoming, outgoing):
 def drive(cmd, cwd, env, request, remote_in, remote_out):
     """Bridge only requests from this child; never forward a shell or a path to the host."""
     with sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, env=env, cwd=cwd) as proc:
-        timer = threading.Timer(165, proc.kill)
+        timer = threading.Timer(900, proc.kill)
         timer.daemon = True
         timer.start()
         try:

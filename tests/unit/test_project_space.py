@@ -53,6 +53,22 @@ class ProjectSpaceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     ps.capture(self.root, [name])
 
+    def test_assignment_scanner_keeps_literals_and_skips_type_plumbing(self):
+        self.assertIsNotNone(ps)
+        clean = [b'password: String,', b'val password = connectionPassword.value',
+                 b'session_token: String', b'token: String?', b'password: String!',
+                 b'fun connect(password: String, scope: X)']
+        secret = [b'password = "hunter2"', b"api_key = 'SK-12345'", b'token = aB3dE5fG',
+                  b'DB_PASSWORD = p@ss!word']
+        for index, line in enumerate(clean + secret):
+            self.write(f'file{index}.txt', line + b'\n')
+        clean_names = [f'file{index}.txt' for index in range(len(clean))]
+        self.assertEqual(set(ps.capture(self.root, clean_names)), set(clean_names))
+        for index in range(len(clean), len(clean) + len(secret)):
+            with self.subTest(line=index):
+                with self.assertRaises(ValueError):
+                    ps.capture(self.root, [f'file{index}.txt'])
+
     def test_capture_refuses_aliases_and_limits(self):
         self.assertIsNotNone(ps)
         for paths in (['Code/a.py', 'code/b.py'], ['a.txt', 'a.txt/b.py'], ['a.py', 'a.py'],

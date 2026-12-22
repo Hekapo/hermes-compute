@@ -37,7 +37,7 @@ def check_task(task):
 def http_json(cfg, path, body=None):
     validate(cfg)
     timeout = 0.35 if path == '/v1/tide/stats' else 1.5
-    conn = http.client.HTTPConnection('127.0.0.1', cfg['port'], timeout=timeout if body is None else 105)
+    conn = http.client.HTTPConnection('127.0.0.1', cfg['port'], timeout=timeout if body is None else 600)
     try:
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
         conn.request('GET' if body is None else 'POST', path, data,

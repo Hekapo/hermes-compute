@@ -52,7 +52,10 @@ _ASSIGNMENT = re.compile(
     r'''(?ix)\b(?:[a-z][a-z0-9]{0,40}[_-]){0,6}(?:database|client|access|refresh|auth|db)?
         (?:password|passwd|secret(?:[_-]key)?|token|api[_-]?key)
         ['"]?[ \t]*[:=][ \t]*
-        (?: "[^"\r\n]+" | '[^'\r\n]+' | [\w+./@!%*=:$?-]+ (?=[ \t]*(?:[,;#}\r\n]|$)) )'''
+        (?: "[^"\r\n]+" | '[^'\r\n]+'
+          | (?! String [?!]? [ \t]*(?:[,;#)\r\n]|$) )
+            (?! [\w]+ (?: \. [\w]+)+ [ \t]*(?:[,;#}\r\n]|$) )
+            [\w+./@!%*=:$?-]+ (?=[ \t]*(?:[,;#}\r\n]|$)) )'''
 )
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')

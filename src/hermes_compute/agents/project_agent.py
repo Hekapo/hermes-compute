@@ -102,7 +102,7 @@ def local_provider(cfg, allowed=BASIC, limit=10):
                         {t['function']['name'] for t in body['tools']} == allowed, 'tool surface')
                 calls.append(1)
                 data = model_task.http_json(cfg, '/v1/chat/completions', dict(model=cfg['model'], tools=body['tools'],
-                                            messages=body['messages'], stream=False, max_tokens=2048))
+                                            messages=body['messages'], stream=False, max_tokens=8192))
                 require(data.get('model', cfg['model']) == cfg['model'], 'model changed')
                 validate_reply(data, allowed)
                 if body.get('stream'):
@@ -249,7 +249,7 @@ def run(settings, base, work, paths, attempt, task, endpoint, *, repository=None
             response = repo_client.drive(cmd, profile.work, env, request, incoming, outgoing)
         else:
             result = subprocess.run(cmd, input=json.dumps(request).encode() + b'\n', cwd=profile.work,
-                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=165)
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=900)
             require(result.returncode == 0 and len(result.stdout) < 524288, 'agent failed')
             response = decode(result.stdout)
         require(response['attempt'] == attempt and response['model'] == endpoint['model'], 'wrong agent')
