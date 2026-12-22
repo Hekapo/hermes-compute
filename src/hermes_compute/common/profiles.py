@@ -47,12 +47,23 @@ def validate(profile: dict) -> dict:
         normalized["holds"] = list(holds)
     if mode in _AGENT:
         peer = profile.get("peer")
-        if type(peer) is not dict or set(peer) - {"launch"} != {"address", "port", "recipes"}:
+        if type(peer) is not dict or set(peer) - {"launch", "route", "path_prefix"} != {"address", "port", "recipes"}:
             raise ValueError("missing agent policy")
         address, port, recipes = peer["address"], peer["port"], peer["recipes"]
+        route = peer.get("route", "tailscale")
+        if route not in ("tailscale", "tunnel"):
+            raise ValueError("invalid agent policy")
+        if "path_prefix" in peer and not (type(peer["path_prefix"]) is str
+                                          and re.fullmatch(r"(/p/[a-z][a-z0-9_-]{0,47})?", peer["path_prefix"])):
+            raise ValueError("invalid agent policy")
+        try:
+            address_ok = ((type(address) is str and route == "tailscale"
+                           and ipaddress.IPv4Address(address) in ipaddress.ip_network("100.64.0.0/10"))
+                          or (route == "tunnel" and address == "127.0.0.1"))
+        except ValueError:
+            address_ok = False
         if not (
-            type(address) is str
-            and ipaddress.IPv4Address(address) in ipaddress.ip_network("100.64.0.0/10")
+            address_ok
             and type(port) is int and 1024 <= port <= 65535
             and type(recipes) is dict and 1 <= len(recipes) <= 128
             and all(type(k) is str and re.fullmatch("[a-z][a-z0-9_-]{0,47}", k)

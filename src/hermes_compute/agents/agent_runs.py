@@ -58,9 +58,12 @@ class Client:
         require(("launch" in self.peer) == (session_key is not None), "wrong agent transport")
         self._key = session_key if session_key is not None else _KEYS.get(device["id"], "")
         require(re.fullmatch(r"[!-~]{16,512}", self._key), "agent not configured")
+        self._prefix = self.peer.get("path_prefix", "")
+        self._tunnel = self.peer.get("route", "tailscale") == "tunnel"
 
     def _request(self, path, *, payload=None, attempt=None):
-        verify_route(self.device)
+        if not self._tunnel:
+            verify_route(self.device)
         peer = self.peer
         # No proxy, redirects, cookies, DNS, shell or fallback to another interface.
         conn = http.client.HTTPConnection(peer["address"], peer["port"], timeout=10)
@@ -68,15 +71,16 @@ class Client:
         try:
             conn.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             conn.sock.settimeout(10)
-            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tailscale0\0")
+            if not self._tunnel:
+                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tailscale0\0")
             conn.sock.connect((peer["address"], peer["port"]))
             if payload is None:
-                conn.request("GET", path, headers=headers)
+                conn.request("GET", self._prefix + path, headers=headers)
             if payload is not None:
                 if attempt is not None:
                     headers["Idempotency-Key"] = attempt
                 headers["Content-Type"] = "application/json"
-                conn.request("POST", path, json.dumps(payload).encode(), headers)
+                conn.request("POST", self._prefix + path, json.dumps(payload).encode(), headers)
             response = conn.getresponse()
             require(response.status == (200 if payload is None else 202), "agent request refused")
             raw = response.read(MAX_RESPONSE + 1)
