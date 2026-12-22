@@ -465,6 +465,46 @@ class Dispatch(unittest.TestCase):
             set(d.status(self.root, self.board, self.testid)), {"task_id", "recipe", "status"}
         )
 
+    def test_blocked_status_reports_reason_and_retry_hint(self):
+        self.board.get.return_value = dict(self.row, status="blocked")
+        self.board.block_reason.return_value = "wrong approved APK"
+        out = d.status(self.root, self.board, self.testid)
+        self.assertEqual(out["status"], "blocked")
+        self.assertEqual(out["reason"], "wrong approved APK")
+        self.assertIn("retry", out["hint"])
+        self.board.block_reason.return_value = None
+        self.assertNotIn("reason", d.status(self.root, self.board, self.testid))
+
+    def test_retry_archives_attempt_journal(self):
+        self.board.get.return_value = dict(self.row, status="blocked")
+        results = self.root / "results"
+        results.mkdir(mode=0o700)
+        results = results / self.testid
+        results.mkdir()
+        (results / "reservation.json").write_text(json.dumps({"attempt": "a" * 32}))
+        self.board.retry.return_value = dict(self.row, status="ready", archived_runs=1)
+        out = d.retry(self.root, self.board, self.testid)
+        self.assertEqual(out["status"], "ready")
+        self.assertEqual(out["archived_runs"], 1)
+        self.assertEqual(out["archived_journal"], self.testid + ".archived-" + "a" * 32)
+        self.assertFalse(results.exists())
+        self.assertTrue((self.root / "results" / out["archived_journal"]).is_dir())
+        self.board.retry.assert_called_once_with(self.testid)
+
+    def test_retry_refuses_ready_cards_and_restores_journal_on_refusal(self):
+        with self.assertRaises(ValueError):
+            d.retry(self.root, self.board, self.testid)
+        self.board.get.return_value = dict(self.row, status="blocked")
+        results = self.root / "results"
+        results.mkdir(mode=0o700)
+        results = results / self.testid
+        results.mkdir()
+        self.board.retry.side_effect = RuntimeError("Compute retry was refused")
+        with self.assertRaises(RuntimeError):
+            d.retry(self.root, self.board, self.testid)
+        self.assertTrue(results.is_dir())
+        self.assertEqual(list((self.root / "results").glob(self.testid + ".archived-*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

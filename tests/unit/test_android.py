@@ -43,6 +43,33 @@ class OfflineAndroid(unittest.TestCase):
         with self.assertRaises(ValueError):
             tasks.android.verify(b"not an unsigned archive", "a" * 64)
 
+    def test_reference_mode_accepts_null_hash(self):
+        import io
+        import zipfile
+        from hermes_compute.common.wire import digest
+
+        android = tasks.android
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {}
+            for key in ("jdk17", "jdk21", "gradle", "sdk", "modules"):
+                folder = Path(d) / key
+                folder.mkdir()
+                cfg[key] = str(folder)
+            good = io.BytesIO()
+            with zipfile.ZipFile(good, "w") as z:
+                z.writestr("AndroidManifest.xml", b"m")
+                z.writestr("classes.dex", b"d")
+            data = good.getvalue()
+            for approved in (None, digest(data)):
+                self.assertEqual(android.verify(data, approved), None)
+            with self.assertRaises(ValueError):
+                android.verify(data, "a" * 64)
+            android.config(dict(cfg, apk_sha256=None))
+            android.config(dict(cfg, apk_sha256=digest(data)))
+            for bad in ("a" * 63, 7, False):
+                with self.assertRaises(ValueError):
+                    android.config(dict(cfg, apk_sha256=bad))
+
 
 if __name__ == "__main__":
     unittest.main()

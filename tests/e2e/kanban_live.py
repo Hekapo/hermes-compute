@@ -270,6 +270,43 @@ class QueueTests(unittest.TestCase):
             )
             self.assertEqual(present(events[-1].payload)["reason"], "worker outcome unknown")
 
+    def test_retry_requeues_blocked_card_and_archives_journal(self):
+        from hermes_cli import kanban_db as kb
+
+        from hermes_compute.controller.compute_kanban import Queue
+
+        q = Queue(self.root)
+        task_id = q.enqueue("build_debug", SNAPSHOT, KEY)
+        claim = q.claim(task_id)
+        q.block(claim, "wrong approved APK")
+        self.assertEqual(q.block_reason(task_id), "wrong approved APK")
+        view = q.retry(task_id)
+        self.assertEqual((view["status"], view["archived_runs"]), ("ready", 1))
+        self.assertIsNone(q.block_reason(task_id))
+        self.assertEqual(q.get(task_id)["status"], "ready")
+        self.assertEqual([t["task_id"] for t in q.ready()], [task_id])
+        with self.native() as conn:
+            self.assertEqual(kb.list_runs(conn, task_id), [])
+            archived = conn.execute(
+                "SELECT id FROM compute_run_archive WHERE task_id = ?", (task_id,)
+            ).fetchall()
+            self.assertEqual(len(archived), 1)
+            self.assertEqual([e.kind for e in kb.list_events(conn, task_id)][-1], "compute_retry")
+        again = q.claim(task_id)
+        self.assertEqual(again["status"], "running")
+        with self.native() as conn:
+            self.assertEqual(len(kb.list_runs(conn, task_id)), 1)
+        with self.assertRaises(RuntimeError):
+            q.retry(task_id)
+
+    def test_state_root_with_board_subdirectory_is_refused(self):
+        from hermes_compute.controller.compute_kanban import Queue
+
+        (self.root / "board").mkdir()
+        with self.assertRaises(ValueError):
+            Queue(self.root)
+        self.assertEqual(list(self.root.glob("*.db")), [])
+
     def test_expiry_blocks_and_native_reclaim_cannot_repeat_after_restart(self):
         from unittest.mock import patch
 

@@ -46,6 +46,10 @@ class Queue:
         root = Path(root)
         if not (root.is_absolute() and root.is_dir() and root.resolve(strict=True) == root):
             raise ValueError("Compute root must be an existing absolute, canonical directory")
+        if (root / "board").is_dir():
+            # The live board lives in ROOT/board. Opening the state root here
+            # would silently create a second empty database next to it.
+            raise ValueError("Compute queue root must be the board directory (ROOT/board)")
         self._root = root
         self._db = root / "compute-kanban.db"
         with self._connect():
@@ -373,3 +377,60 @@ class Queue:
         with self._connect() as conn:
             task, _, _ = self._active(conn, claim)
             self._block_task(conn, task, reason)
+
+    def block_reason(self, task_id: str):
+        """Reason of the newest block that no later unblock or retry has cleared."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'blocked' "
+                "AND id > COALESCE((SELECT MAX(id) FROM task_events WHERE task_id = ? "
+                "AND kind IN ('unblocked', 'compute_retry')), 0) "
+                "ORDER BY id DESC LIMIT 1",
+                (task_id, task_id),
+            ).fetchone()
+        if row is None or row["payload"] is None:
+            return None
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            return None
+        reason = payload.get("reason") if isinstance(payload, dict) else None
+        if not isinstance(reason, str) or not reason.isprintable() or len(reason) > 512:
+            return None
+        return reason
+
+    def retry(self, task_id: str) -> dict:
+        """Operator-approved requeue of a blocked card. The attempt journal is
+        archived into compute_run_archive instead of being deleted, then the
+        card returns to ready with first-claim semantics restored."""
+        with self._connect() as conn, kbc.write_txn(conn):
+            task = kb.get_task(conn, task_id)
+            if task is None:
+                raise KeyError("unknown Compute task")
+            view = self._view(task)
+            if task.status != "blocked":
+                raise RuntimeError("Compute retry needs a blocked task")
+            self._assert_detached(conn, task)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS compute_run_archive AS "
+                "SELECT * FROM task_runs WHERE 0"
+            )
+            conn.execute(
+                "INSERT INTO compute_run_archive SELECT * FROM task_runs WHERE task_id = ?",
+                (task_id,),
+            )
+            archived_runs = conn.execute(
+                "DELETE FROM task_runs WHERE task_id = ?", (task_id,)
+            ).rowcount
+            moved = conn.execute(
+                "UPDATE tasks SET status = 'ready', started_at = NULL, claim_lock = NULL, "
+                "claim_expires = NULL, current_run_id = NULL, worker_pid = NULL, "
+                "consecutive_failures = 0, last_failure_error = NULL, block_kind = NULL, "
+                "block_recurrences = 0 "
+                "WHERE id = ? AND status = 'blocked'",
+                (task_id,),
+            ).rowcount
+            if moved != 1:
+                raise RuntimeError("Compute retry was refused")
+            kb._append_event(conn, task_id, "compute_retry", {"archived_runs": archived_runs})
+            return dict(view, status="ready", archived_runs=archived_runs)

@@ -45,8 +45,10 @@ def config(obj):
     require(
         isinstance(obj, dict)
         and set(obj) == {*paths, "apk_sha256"}
-        and isinstance(obj["apk_sha256"], str)
-        and SHA.fullmatch(obj["apk_sha256"]),
+        and (
+            obj["apk_sha256"] is None
+            or (isinstance(obj["apk_sha256"], str) and SHA.fullmatch(obj["apk_sha256"]))
+        ),
         "invalid Android config",
     )
     for key in paths:
@@ -200,7 +202,10 @@ def command(work):
 
 
 def verify(data, expected):
-    require(isinstance(expected, str) and digest(data) == expected, "wrong approved APK")
+    # expected=None is the reference mode: the owner approved a build that only
+    # reports its hash (the receipt carries sha256); the APK must still be sane.
+    require(expected is None or (isinstance(expected, str) and digest(data) == expected),
+            "wrong approved APK")
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             names = z.namelist()

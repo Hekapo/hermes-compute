@@ -1,0 +1,34 @@
+# Hermes Compute — постоянная служба очереди (user unit).
+# Заполните плейсхолдеры перед установкой:
+#   @ROOT@    — каталог состояния (devices.json, recipes.json, board/, results/)
+#   @RELEASE@ — каталог распакованного выпуска (содержит src/)
+#   @PYTHON@  — абсолютный путь к python3 выпуска Hermes
+# Установка:
+#   mkdir -p ~/.config/systemd/user
+#   sed "s|@ROOT@|$ROOT|;s|@RELEASE@|$RELEASE|;s|@PYTHON@|$PYTHON|" \
+#     installers/linux/hermes-compute.service > ~/.config/systemd/user/hermes-compute.service
+#   systemctl --user daemon-reload && systemctl --user enable --now hermes-compute
+# Ручной цикл `once` из чата не заменяет службу: он не переживает сеанс,
+# конкурирует с watch за блокировку доски и может оборвать живую сборку.
+
+[Unit]
+Description=Hermes Compute - private Kanban dispatcher
+ConditionPathExists=@ROOT@/devices.json
+ConditionPathExists=@ROOT@/recipes.json
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=@RELEASE@
+ExecStart=@PYTHON@ -IB @RELEASE@/src/hermes_compute/controller/dispatch.py --root @ROOT@ watch --interval 10
+Restart=on-failure
+RestartSec=30s
+Nice=10
+NoNewPrivileges=yes
+KillMode=mixed
+TimeoutStopSec=720s
+
+[Install]
+WantedBy=default.target

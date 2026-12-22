@@ -372,7 +372,48 @@ def status(root, board, task):
     require(TASK.fullmatch(task), "invalid task")
     row = board.get(task)
     require(row["task_id"] == task and RECIPE.fullmatch(row["recipe"]), "invalid record")
-    return _summary(root, row)
+    result = _summary(root, row)
+    if row["status"] == "blocked":
+        reason = board.block_reason(task)
+        if reason:
+            result["reason"] = reason
+        result["hint"] = "card is blocked; fix the cause, then run retry (or reconcile-agent for analysis)"
+    return result
+
+
+def retry(root, board, task):
+    """Requeue a blocked card after the operator fixed the cause. The attempt
+    journal is archived on disk; the board journal is archived by Queue.retry."""
+    require(TASK.fullmatch(task), "invalid task")
+    row = board.get(task)
+    require(row["task_id"] == task and row["status"] == "blocked", "not blocked")
+    results = root / "results"
+    directory = results / task
+    archived = None
+    if results.is_dir() and directory.is_dir():
+        results = private(results)
+        directory = results / task
+        attempt = None
+        if os.path.lexists(directory / "reservation.json"):
+            attempt = load(directory / "reservation.json")["attempt"]
+            require(ID.fullmatch(attempt), "invalid attempt")
+        else:
+            attempt = str(1 + sum(1 for _ in results.glob(task + ".archived-*")))
+        archived = results / (task + ".archived-" + attempt)
+        require(not archived.exists(), "archive already exists")
+        directory.rename(archived)
+    try:
+        view = board.retry(task)
+    except Exception:
+        if archived is not None:
+            archived.rename(directory)
+        raise
+    return dict(
+        task_id=task,
+        status="ready",
+        archived_runs=view.get("archived_runs"),
+        archived_journal=archived.name if archived is not None else None,
+    )
 
 
 def _agent_record(root, board, task):
@@ -1592,7 +1633,7 @@ def main():
     registration.add_argument("--project", required=True, type=Path)
     registration.add_argument("--include", required=True, nargs="+")
     registration.add_argument("--devices", required=True, nargs="+")
-    for action in ("submit", "status", "plan", "auto", "analysis-result", "reconcile-agent", "chat-review", "chat-build"):
+    for action in ("submit", "status", "retry", "plan", "auto", "analysis-result", "reconcile-agent", "chat-review", "chat-build"):
         cmd = sub.add_parser(action)
         cmd.add_argument("value")
         if action in ("chat-review", "chat-build"):
@@ -1679,6 +1720,8 @@ def _command(root, args):
         return submit(root, board, args.value)
     if args.action == "status":
         return status(root, board, args.value)
+    if args.action == "retry":
+        return retry(root, board, args.value)
     if args.action == "monitor":
         return monitor(root, board)
     if args.action == "overview":
