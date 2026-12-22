@@ -16,6 +16,12 @@ PY = VENV / "bin/python"
 def main():
     if not (sys.flags.isolated and sys.flags.dont_write_bytecode and __debug__):
         raise SystemExit("Run with python3 -IB")
+    for leaf in (".hermes", ".git"):
+        if not (SRC / leaf).is_dir():
+            raise SystemExit(
+                f"COMPUTE_HERMES_SRC must be a full Hermes checkout containing a {leaf} "
+                "directory (a linked git worktree, where .git is a file, will not work)"
+            )
     os.umask(0o077)
     files = [
         Path(__file__).resolve(),

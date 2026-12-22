@@ -411,12 +411,20 @@ class Queue:
             if task.status != "blocked":
                 raise RuntimeError("Compute retry needs a blocked task")
             self._assert_detached(conn, task)
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(task_runs)")]
+            if not columns or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", c) for c in columns):
+                raise RuntimeError("unexpected task_runs schema")
+            stored = [row[1] for row in conn.execute("PRAGMA table_info(compute_run_archive)")]
+            if stored and stored != columns:
+                raise RuntimeError("compute_run_archive schema drift; migrate the archive first")
+            joined = ", ".join(columns)
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS compute_run_archive AS "
-                "SELECT * FROM task_runs WHERE 0"
+                f"CREATE TABLE IF NOT EXISTS compute_run_archive AS "
+                f"SELECT {joined} FROM task_runs WHERE 0"
             )
             conn.execute(
-                "INSERT INTO compute_run_archive SELECT * FROM task_runs WHERE task_id = ?",
+                f"INSERT INTO compute_run_archive ({joined}) "
+                f"SELECT {joined} FROM task_runs WHERE task_id = ?",
                 (task_id,),
             )
             archived_runs = conn.execute(

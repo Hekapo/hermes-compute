@@ -59,7 +59,7 @@ python3 -ISB src/hermes_compute/controller/compute.py --config "$DEVICES" probe 
 
 Выполняйте проверки последовательно. Для обычных тестов и мастера Linux используйте команды из [README](../README.md). Некоторые тесты требуют Git-историю, определённую платформу или внешний манифест `COMPUTE_REFERENCE_MANIFEST`. Не публикуйте этот манифест.
 
-Для проверок очереди задайте `COMPUTE_HERMES_SRC` и `COMPUTE_HERMES_VENV` — пути к совместимым исходникам Hermes Agent и окружению с `bin/python`. Сценарий использует `bwrap` и отключает сеть внутри проверки.
+Для проверок очереди задайте `COMPUTE_HERMES_SRC` и `COMPUTE_HERMES_VENV` — пути к совместимым исходникам Hermes Agent и окружению с `bin/python`. `COMPUTE_HERMES_SRC` должен быть полным checkout: внутри него обязательны каталоги `.git` и `.hermes` (связанный git worktree, где `.git` — файл, не подходит; раннер сообщит об этом явно). Сценарий использует `bwrap` и отключает сеть внутри проверки.
 
 ```bash
 python3 -IB tests/e2e/run_kanban.py

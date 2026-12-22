@@ -138,7 +138,7 @@ def complete(cfg, text):
 def ask(dev, route, model, text, before_send):
     from hermes_compute.controller import compute
 
-    with compute.connect(dev, route, time.monotonic() + 120) as (writer, reader, _):
+    with compute.connect(dev, route, time.monotonic() + 310) as (writer, reader, _):
         send(writer, op='model-task', owner=dev['owner'], model=model)
         ready = packet(reader, bound=1024)
         require(ready == dict(kind='model-ready', model=model), 'model not ready')

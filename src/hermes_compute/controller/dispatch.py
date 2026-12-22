@@ -400,12 +400,23 @@ def retry(root, board, task):
         else:
             attempt = str(1 + sum(1 for _ in results.glob(task + ".archived-*")))
         archived = results / (task + ".archived-" + attempt)
-        require(not archived.exists(), "archive already exists")
-        directory.rename(archived)
+        try:
+            os.mkdir(archived)  # exclusive claim; rename replaces this empty claim dir
+        except FileExistsError:
+            if archived.is_dir() and not any(archived.iterdir()):
+                os.rmdir(archived)  # leftover claim from a crashed run
+                os.mkdir(archived)
+            else:
+                raise RuntimeError("archive already exists")
+        try:
+            os.rename(directory, archived)
+        except OSError:
+            archived.rmdir()
+            raise
     try:
         view = board.retry(task)
     except Exception:
-        if archived is not None:
+        if archived is not None and not directory.exists():
             archived.rename(directory)
         raise
     return dict(

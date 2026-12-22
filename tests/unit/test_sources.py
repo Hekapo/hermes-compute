@@ -167,7 +167,7 @@ class SourceSelection(unittest.TestCase):
         bundle = w / "worker.pyz"
         compute.bundle(bundle)
         cmd = [sys.executable, "-ISB", str(bundle)]
-        reg = json.loads(sp.check_output([*cmd, "init"]))["device"]
+        reg = json.loads(sp.check_output([*cmd, "init", "--max-cpu", "101"]))["device"]
         allow = sp.run(
             [*cmd, "approve-source", "demo", "--include", "item.py"], capture_output=True, timeout=8
         )

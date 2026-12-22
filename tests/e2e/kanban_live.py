@@ -299,6 +299,20 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             q.retry(task_id)
 
+    def test_retry_refuses_archive_schema_drift(self):
+        from hermes_compute.controller.compute_kanban import Queue
+
+        q = Queue(self.root)
+        task_id = q.enqueue("build_debug", SNAPSHOT, KEY)
+        claim = q.claim(task_id)
+        q.block(claim, "wrong approved APK")
+        with self.native() as conn:
+            conn.execute("CREATE TABLE compute_run_archive (bogus TEXT)")
+            conn.commit()
+        with self.assertRaises(RuntimeError):
+            q.retry(task_id)
+        self.assertEqual(q.get(task_id)["status"], "blocked")
+
     def test_state_root_with_board_subdirectory_is_refused(self):
         from hermes_compute.controller.compute_kanban import Queue
 

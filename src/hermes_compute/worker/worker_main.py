@@ -114,6 +114,7 @@ def init(args):
         ("cache-mib", 0),
         ("ttl", 3600),
         ("timeout", 120),
+        ("max-cpu", 80),
     ]:
         parser.add_argument("--" + key, type=int, default=default)
     parser.add_argument("--operations", default="pycheck")
@@ -140,6 +141,7 @@ def init(args):
         "disk settings",
     )
     require(10 <= cfg.ttl <= 604800 and 1 <= cfg.timeout <= 3600, "duration")
+    require(10 <= cfg.max_cpu <= 101, "max-cpu")
     if "java" in ops:
         require(Path(cfg.jdk).is_absolute() and Path(cfg.jdk).is_dir(), "absolute JDK path required")
     require({x.name for x in ROOT.iterdir()} == {"worker.pyz"}, "dedicated empty directory required")
@@ -179,6 +181,7 @@ def init(args):
         operations=ops,
         jdk=cfg.jdk,
         require_ac=cfg.require_ac,
+        max_cpu=cfg.max_cpu,
         windows_snapshot=cfg.windows_snapshot,
     )
     store = store_for(profile)
@@ -195,6 +198,9 @@ def init(args):
         root=str(ROOT),
         routes=[dict(name="local", local=True)],
     )
+    if settings is not None and settings["apk_sha256"] is None:
+        # Loud signal: this worker accepts any sane APK until the owner pins a hash.
+        device["android_reference"] = True
     send(OUT, device=device)
 
 
@@ -318,7 +324,8 @@ def resource_sample(policy):
     values = sample(ROOT)
     activities, refused = protected_activity(policy.get("protect", {}))
     values.update(activities)
-    return values, refused + reasons(values, require_ac=policy["require_ac"], min_disk=policy["reserve"])
+    return values, refused + reasons(values, require_ac=policy["require_ac"], min_disk=policy["reserve"],
+                                     max_cpu=policy.get("max_cpu", 80))
 
 
 def job(store, policy, request):
@@ -470,6 +477,9 @@ def job(store, policy, request):
         )
         if status == "done":
             receipt["worker_elapsed_ms"] = elapsed_ms
+        if op == android.OP:
+            # Reference mode (apk_sha256=null): the receipt hash is the future standard.
+            receipt["reference"] = policy["android"]["apk_sha256"] is None
         state.update(phase="finished", receipt=receipt, expires=time.time() + policy["ttl"])
         atomic(folder / "state.json", state)
         store.trim(a)
@@ -644,7 +654,7 @@ def model_request(store, policy, req):
 
     cfg = model_task.validate(policy.get('local_model'))
     require(set(req) == {'op', 'owner', 'model'} and req['model'] == cfg['model'], 'model not permitted')
-    timer = threading.Timer(115, os._exit, args=(2,))
+    timer = threading.Timer(300, os._exit, args=(2,))
     timer.daemon = True
     timer.start()
     try:

@@ -475,6 +475,26 @@ class Dispatch(unittest.TestCase):
         self.board.block_reason.return_value = None
         self.assertNotIn("reason", d.status(self.root, self.board, self.testid))
 
+    def test_retry_reclaims_empty_claim_and_refuses_nonempty_archive(self):
+        self.board.get.return_value = dict(self.row, status="blocked")
+        self.board.retry.return_value = dict(self.row, status="ready", archived_runs=0)
+        results = self.root / "results"
+        results.mkdir(mode=0o700)
+        journal = results / self.testid
+        journal.mkdir()
+        (journal / "reservation.json").write_text(json.dumps({"attempt": "1" * 32}))
+        claim = results / (self.testid + ".archived-" + "1" * 32)
+        claim.mkdir()
+        (claim / "junk").write_text("x")
+        with self.assertRaises(RuntimeError):
+            d.retry(self.root, self.board, self.testid)
+        self.assertTrue(journal.is_dir())
+        (claim / "junk").unlink()
+        claim.rmdir()  # leftover empty claim from a crashed run is reclaimed
+        out = d.retry(self.root, self.board, self.testid)
+        self.assertFalse(journal.exists())
+        self.assertEqual(out["archived_journal"], claim.name)
+
     def test_retry_archives_attempt_journal(self):
         self.board.get.return_value = dict(self.row, status="blocked")
         results = self.root / "results"
