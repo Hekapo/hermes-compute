@@ -339,7 +339,7 @@ def register(ctx):
         try:
             proc = subprocess.run(
                 [sys.executable, '-IB', str(Path(controller).with_name('model_task.py')), root],
-                input=json.dumps(dict(origin=origin, task=task), ensure_ascii=False).encode(), timeout=145,
+                input=json.dumps(dict(origin=origin, task=task), ensure_ascii=False).encode(), timeout=330,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env={'HOME': root, 'LANG': 'C.UTF-8', 'PATH': '/usr/bin:/bin'},
             )
