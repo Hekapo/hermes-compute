@@ -22,6 +22,23 @@ class CommandLine(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_flat_release_entry_points_without_package_path(self):
+        dest = self.tmp / 'release'
+        subprocess.run([sys.executable, '-IB', ROOT / 'scripts/build_release.py', dest, '--no-smoke'],
+                       check=True, cwd=self.tmp, capture_output=True, timeout=15)
+        for name in ('model_task', 'compute_jobs', 'model_probe'):
+            with self.subTest(name=name):
+                args = ['--help'] if name == 'model_probe' else [str(self.tmp)]
+                result = subprocess.run([sys.executable, '-IB', dest / (name + '.py'), *args],
+                                        input=b'{}', cwd=self.tmp, capture_output=True, timeout=5)
+                self.assertEqual(result.stderr, b'')
+                if name == 'model_probe':
+                    self.assertEqual(result.returncode, 0)
+                    self.assertIn(b'usage:', result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn('error', json.loads(result.stdout))
+
     def test_isolated_bundles(self):
         for command, count in (("bundle", 21), ("bundle-receiver", 4)):
             path = self.tmp / (command + ".pyz")

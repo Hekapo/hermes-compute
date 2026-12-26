@@ -437,4 +437,9 @@ with TestClient(app) as c:
         assert c.post(toggle, json=revoke).json()['projects'][0]['enabled'] is False
         assert c.post(access, json=chat).json()['projects'][0]['enabled'] is False
         assert state()['tasks'] == second['tasks']
+    # SSH is replaced with /usr/bin/false inside this namespace.
+    check = subprocess.run([sys.executable, '-IB', '/code/src/hermes_compute/controller/dispatch.py',
+                            '--root', str(state_dir), 'once'], capture_output=True, timeout=6)
+    assert check.returncode == 0 and json.loads(check.stdout)['status'] == 'waiting', check.stderr
+    assert state()['tasks'] == [dict(record.json(), reason='no_online_device')], 'missing queue reason'
     print("panel verified")

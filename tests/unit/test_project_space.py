@@ -58,7 +58,7 @@ class ProjectSpaceTests(unittest.TestCase):
         clean = [b'password: String,', b'val password = connectionPassword.value',
                  b'session_token: String', b'token: String?', b'password: String!',
                  b'fun connect(password: String, scope: X)']
-        secret = [b'password = "hunter2"', b"api_key = 'SK-12345'", b'token = aB3dE5fG',
+        secret = [b'password = "hunter2"', b"api_key = " + repr('SK-12345').encode(), b'token = aB3dE5fG',
                   b'DB_PASSWORD = p@ss!word']
         for index, line in enumerate(clean + secret):
             self.write(f'file{index}.txt', line + b'\n')

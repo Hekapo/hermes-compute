@@ -118,6 +118,7 @@
 
 # Developer scripts
 !/scripts/
+!/scripts/build_release.py
 !/scripts/check_repository.py
 !/scripts/hermes-compute.py
 

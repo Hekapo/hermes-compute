@@ -281,6 +281,10 @@ inventory = original
 await client.refetchQueries()
 await wait(() => cards().length === 1)
 const first = owner
+rows = [{ recipe: 'hello', task_id: 't_01234567', status: 'ready', reason: 'no_online_device' }]
+await client.refetchQueries()
+await wait(() => document.querySelector('.hc-job'))
+assert.match(document.querySelector('.hc-job').textContent, /Нет связи с разрешёнными ПК/)
 rows = [
   {
     recipe: 'hello',

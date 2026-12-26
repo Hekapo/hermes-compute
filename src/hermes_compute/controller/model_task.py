@@ -158,6 +158,10 @@ def binding(dev):
     return fleet.revision({k: v for k, v in dev.items() if k != 'control'})
 
 
+class AdmissionDenied(ValueError):
+    """A known policy rejection, not a transport failure."""
+
+
 def permitted(root, registry, origin):
     from hermes_compute.controller import compute
     from hermes_compute.controller import fleet
@@ -167,13 +171,16 @@ def permitted(root, registry, origin):
     grant = decode(fleet._read(root / 'model-share.json', private=True))
     require(set(grant) == {'device', 'revision', 'model', 'origins'}
             and type(origin) is str and SHA.fullmatch(origin)
-            and type(grant['origins']) is list and MODEL.fullmatch(grant['model'])
-            and (origin in grant['origins'] or owner_access.allowed(root, origin, 'model')),
-            'not approved for this chat')
-    dev = registry[grant['device']]
-    require(binding(dev) == grant['revision'] and compute.device_state(dev) == 'active'
-            and profiles.permissions(dev.get('profile', {})).get('compute') is True
-            and not any(r.get('local') for r in dev['routes']), 'unapproved device')
+            and type(grant['origins']) is list and MODEL.fullmatch(grant['model']), 'invalid model grant')
+    if origin not in grant['origins'] and not owner_access.allowed(root, origin, 'model'):
+        raise AdmissionDenied('operation_not_allowed_for_chat')
+    dev = registry.get(grant['device'])
+    if dev is None or binding(dev) != grant['revision']:
+        raise AdmissionDenied('model_grant_changed')
+    if (compute.device_state(dev) != 'active'
+            or profiles.permissions(dev.get('profile', {})).get('compute') is not True
+            or any(r.get('local') for r in dev['routes'])):
+        raise AdmissionDenied('model_device_disabled')
     return dev, grant['model']
 
 
@@ -233,6 +240,8 @@ def delegate(root, origin, task):
             acquire(stack, root, dev, registry)
         samples, _ = d.compute.probe_workers({key: dev}, deadline=time.monotonic() + 8, inventory=True)
         row = samples.get(key)
+        if row is None:
+            raise AdmissionDenied('model_probe_failed')
         if row and (row.get('attempts') or row.get('model_inventory', {}).get('busy') is True):
             raise SlotBusy('busy model')
         require(row and row.get('local_model') == dict(name=model, available=True)
@@ -258,7 +267,11 @@ def delegate(root, origin, task):
 
         answer = answer_text(ask(dev, route, model, task, before_send))
         with fleet.transaction(root) as current:
-            require(permitted(root, d.devices(current), origin) == (dev, model), 'revoked')
+            # A revocation after sending must never look like a pre-send refusal.
+            try:
+                require(permitted(root, d.devices(current), origin) == (dev, model), 'revoked')
+            except AdmissionDenied as exc:
+                raise ValueError('revoked') from exc
             raw = fleet._read(path, private=True)
             require(decode(raw) == receipt, 'changed receipt')
             result = dict(receipt, status='done', answer=answer, sha256=digest(answer.encode()))
@@ -271,6 +284,12 @@ if __name__ == '__main__':
         request = decode(sys.stdin.buffer.read(120000))
         require(set(request) == {'origin', 'task'} and len(sys.argv) == 2, 'invalid envelope')
         print(json.dumps(delegate(Path(sys.argv[1]), **request), ensure_ascii=False))
+    except AdmissionDenied as exc:
+        print(json.dumps({'denied': str(exc)}))
+        sys.exit(1)
+    except SlotBusy:
+        print(json.dumps({'denied': 'model_busy'}))
+        sys.exit(1)
     except Exception:
         print(json.dumps({'error': 'not confirmed'}))
         sys.exit(1)

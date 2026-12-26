@@ -176,7 +176,7 @@ def _public(row):
         or not re.fullmatch("[a-z_]{1,24}", row["status"])
     ):
         raise ValueError
-    return {
+    result = {
         k: row[k]
         for k in (
             "task_id",
@@ -192,6 +192,9 @@ def _public(row):
         )
         if k in row
     }
+    if row['status'] == 'ready' and row.get('reason') == 'no_online_device':
+        result['reason'] = row['reason']
+    return result
 
 
 def _enrollment(row):

@@ -52,8 +52,9 @@ class Queue:
             raise ValueError("Compute queue root must be the board directory (ROOT/board)")
         self._root = root
         self._db = root / "compute-kanban.db"
-        with self._connect():
-            pass  # initialize the isolated native schema; never resolve a default DB
+        with self._connect() as conn:
+            conn.execute('CREATE TABLE IF NOT EXISTS compute_offline '
+                         '(task_id TEXT PRIMARY KEY, observed INTEGER NOT NULL)')
 
     @contextmanager
     def _connect(self):
@@ -177,6 +178,28 @@ class Queue:
                 idempotency_key=native_key,
             )
 
+    def observe_offline(self, task_id, offline):
+        # A failed probe is transient. Do not claim, block or append events on every poll.
+        with self._connect() as conn, kbc.write_txn(conn):
+            if self._view(kb.get_task(conn, task_id))['status'] != 'ready':
+                return
+            if not offline:
+                conn.execute('DELETE FROM compute_offline WHERE task_id=?', (task_id,))
+                return
+            conn.execute('INSERT INTO compute_offline VALUES (?, ?) ON CONFLICT(task_id) '
+                         'DO UPDATE SET observed=excluded.observed '
+                         'WHERE observed NOT BETWEEN excluded.observed-30 AND excluded.observed',
+                         (task_id, int(time.time())))
+
+    def _public_view(self, conn, task):
+        view = self._view(task)
+        if view['status'] == 'ready' and conn.execute(
+            'SELECT 1 FROM compute_offline WHERE task_id=? AND ?-observed BETWEEN 0 AND 90',
+            (task.id, int(time.time())),
+        ).fetchone():
+            view['reason'] = 'no_online_device'
+        return view
+
     def recent(self):
         with self._connect() as conn:
             rows = kb.list_tasks(
@@ -185,7 +208,7 @@ class Queue:
             result = []
             for task in rows:
                 try:
-                    result.append(self._view(task))
+                    result.append(self._public_view(conn, task))
                 except KeyError:
                     continue
             return result
@@ -193,7 +216,7 @@ class Queue:
     def get(self, task_id: str, *, origin=None) -> dict:
         with self._connect() as conn:
             task = kb.get_task(conn, task_id)
-            view = self._view(task)
+            view = self._public_view(conn, task)
             if origin is not None and json.loads(task.body).get("origin") != origin:
                 raise ValueError("different review origin")
             return view
@@ -246,7 +269,7 @@ class Queue:
             for status in ("running", "ready"):
                 for task in kb.list_tasks(conn, assignee=_ASSIGNEE, tenant=_MARKER, status=status):
                     try:
-                        view = self._view(task)
+                        view = self._public_view(conn, task)
                     except KeyError:
                         continue
                     if status == "running":
@@ -272,6 +295,8 @@ class Queue:
                 view["origin"] = body["origin"]
             attempt = secrets.token_hex(16)
             owner = f"compute-external/{attempt}/{secrets.token_hex(16)}"
+            with kbc.write_txn(conn):
+                conn.execute('DELETE FROM compute_offline WHERE task_id=?', (task_id,))
             claimed = kb.claim_task(conn, task_id, claimer=owner, expect_assignee=_ASSIGNEE)
             if claimed is None or claimed.current_run_id is None or claimed.claim_lock != owner:
                 raise RuntimeError("Compute claim was not acquired")

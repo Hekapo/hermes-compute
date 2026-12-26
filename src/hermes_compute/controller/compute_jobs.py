@@ -212,6 +212,8 @@ def run(root, key):
             require(len(question['text'].encode()) <= 2048, 'question too long')
             status = question['status']
         transition(root, key, 'running', status=status, output=data, digest=fingerprint([key, data]), finished=time.time_ns())
+    except model_task.AdmissionDenied as exc:
+        transition(root, key, current, status='blocked', reason=str(exc), finished=time.time_ns())
     except Exception as exc:
         if job.get('source_count'):
             from hermes_compute.repository.source_channel import LocalUnavailable
@@ -313,6 +315,9 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except model_task.AdmissionDenied as error:
+        print(json.dumps({'denied': str(error)}))
+        sys.exit(1)
     except Exception as error:
         print(json.dumps({'error': 'Compute: request denied or unconfirmed', 'reason': type(error).__name__}))
         sys.exit(1)

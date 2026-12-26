@@ -83,6 +83,20 @@ row = call()
 assert row.get("status") == "ready", list(row)
 assert call() == row and len(board.ready()) == 1
 assert "origin-chat" not in str(board.recent())
+with patch.object(d.compute, 'request', side_effect=EOFError('private host')):
+    assert d.once(root, board, reg)['status'] == 'waiting'
+    waiting = dict(row, reason='no_online_device')
+    assert d.status(root, board, row['task_id']) == waiting, 'missing offline reason'
+    assert d.overview(root, board)['tasks'] == [waiting]
+    assert call() == waiting and len(board.ready()) == 1
+    status_reply = registry.dispatch('compute_status', {'task_id': row['task_id']})
+    assert isinstance(status_reply, str) and json.loads(status_reply) == waiting
+with patch.object(d, '_agent_choice', return_value={'selected': None, 'reasons': {'node': ['cpu_high']}}):
+    assert d.once(root, board, reg)['status'] == 'waiting'
+    assert d.status(root, board, row['task_id']) == row, 'stale offline reason'
+with patch.object(d.compute, 'request', side_effect=EOFError):
+    assert d.once(root, board, reg)['status'] == 'waiting'
+    assert d.status(root, board, row['task_id']) == waiting
 api = Mock()
 run = "run_" + "7" * 32
 api.start.return_value = dict(run_id=run, status="started", replayed=False)
@@ -98,6 +112,7 @@ with patch.object(d, "agent_transport", return_value=api), \
         assert d.once(root, board, reg)["status"] == "done"
         assert d.once(root, board, reg) == {"status": "empty"}
         api.start.assert_called_once()
+        assert 'reason' not in d.status(root, board, row['task_id'])
     finally:
         waiter.join(timeout=4)
     result, = replies

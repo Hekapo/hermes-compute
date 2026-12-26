@@ -688,7 +688,7 @@ def _chat_state(root, board, name, origin, *, build, task=None):
         summary = _summary(root, row)
         reply = dict(task_id=task, recipe=name, status=summary["status"])
         if reply["status"] != "done":
-            return reply
+            return summary
         if build:
             require(summary["operation"] == rule["operation"], "changed operation")
             path = _artifact(root, row, summary, approved)
@@ -726,6 +726,8 @@ def _summary(root, row):
     task = row["task_id"]
     require(TASK.fullmatch(task) and RECIPE.fullmatch(row["recipe"]), "invalid record")
     result = {k: row[k] for k in ("task_id", "recipe", "status")}
+    if row["status"] == "ready" and row.get("reason") == "no_online_device":
+        result["reason"] = row["reason"]
     if row["status"] == "done":
         path = root / "results" / task / "summary.json"
         if path.is_file():
@@ -1045,35 +1047,46 @@ def _assign(root, board, registry, row, busy=frozenset(), stop=None, *, slots=No
     try:
         rule, key = recipe(root, row["recipe"])
         require(row["snapshot"] == rule["snapshot"] and row["key"] == key, "changed recipe")
-        allowed = {
-            k: item
-            for k, item in fleet.candidates(root, row["recipe"], rule, registry).items()
-            if busy.isdisjoint(_host_keys(item))
-        }
+        candidates = fleet.candidates(root, row["recipe"], rule, registry)
+        allowed = {k: item for k, item in candidates.items() if busy.isdisjoint(_host_keys(item))}
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         if stop is not None and stop.is_set():
             return None
         compute_log.record(root, "policy_changed", exc, task=task)
         board.block(board.claim(task), "policy_changed")
         return dict(status="blocked", task_id=task)
-    if not allowed:
+
+    def waiting(offline=False):
+        if board is not None and (offline or row.get('reason') == 'no_online_device'):
+            board.observe_offline(task, offline)
         return None
+
+    if not allowed:
+        return waiting()
     report = partial(compute_log.record, root, task=task)
+    estimate = None
     if rule["operation"] == "analysis":
-        chosen = _agent_choice(allowed, row["recipe"], rule, report)["selected"]
+        choice = _agent_choice(allowed, row["recipe"], rule, report)
     else:
         choice, estimate = _choose_build(root, row["recipe"], rule, allowed, report, board=board)
-        chosen = choice["selected"]
-        if chosen and row.get("automatic") and "source_name" in rule:
+    if stop is not None and stop.is_set():
+        return None
+    chosen = choice["selected"]
+    if chosen is None:
+        reasons = choice.get('reasons', {})
+        offline = candidates.keys() == reasons.keys() and all(
+            codes in (['unavailable'], ['link_down']) for codes in reasons.values()
+        )
+        return waiting(offline)
+    if rule["operation"] != "analysis":
+        if row.get("automatic") and "source_name" in rule:
             from hermes_compute.platform import meters
 
             # Never move work to this host implicitly. An unfavorable plan stays unclaimed.
             if decide(rule, meters.sample(root), choice, estimate)["decision"] != "remote":
-                return None
+                return waiting()
         if choice.get("route"):
             rule = dict(rule, selected_route=choice["route"])
-    if chosen is None or (stop is not None and stop.is_set()):
-        return None
     device = allowed[chosen]
     keys = _host_group(_host_keys(device), registry)
     if stop is not None and stop.is_set():
@@ -1082,10 +1095,10 @@ def _assign(root, board, registry, row, busy=frozenset(), stop=None, *, slots=No
         try:
             _take_slots(slots, root, keys)
         except BlockingIOError:
-            return None
+            return waiting()
     claim = fleet.claim_current(root, board, task, row["recipe"], device, rule)
     if claim is None:
-        return None
+        return waiting()
     return row, claim, rule, chosen, device, keys
 
 

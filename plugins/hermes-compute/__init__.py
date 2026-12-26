@@ -17,6 +17,26 @@ DECISIONS = {
 }
 HELP = "/compute submit <рецепт> · /compute plan <рецепт> · /compute auto <рецепт>  ·  /compute status <номер задачи>"
 ERROR = {"error": "Compute не подтвердил операцию. Проверьте очередь перед повтором."}
+DENIALS = {
+    'operation_not_allowed_for_chat': 'Права этого чата не разрешают поручения модели. Проверь доступные рецепты через compute_catalog.',
+    'model_grant_changed': 'Конфигурация ПК не совпадает с разрешением на модель. Владелец должен проверить привязку.',
+    'model_device_disabled': 'Настройки ПК запрещают выполнение поручений модели.',
+    'model_probe_failed': 'Compute не смог проверить доступность ПК с моделью.',
+    'model_busy': 'ПК с моделью занят.',
+}
+
+
+def _denial(proc, fallback):
+    if proc.returncode == 1 and len(proc.stdout) <= 128:
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            return fallback
+        if type(data) is dict and set(data) == {'denied'}:
+            reason = data['denied']
+            if type(reason) is str and reason in DENIALS:
+                return json.dumps(dict(error=DENIALS[reason], reason=reason), ensure_ascii=False)
+    return fallback
 
 
 def _launch_job(script, root, job, session):
@@ -63,6 +83,8 @@ def _background_tools(ctx, script, root):
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    env={'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'LANG': 'C.UTF-8'})
                 if p.returncode or len(p.stdout) > 524288:
+                    if action == 'start':
+                        return _denial(p, json.dumps(ERROR))
                     return json.dumps(ERROR)
                 data = json.loads(p.stdout)
                 if action in ('start', 'reply') and data.pop('launch') is True:
@@ -204,6 +226,8 @@ def register(ctx):
                 return ERROR
             if row["task_id" if action == "status" else "recipe"] != value:
                 return ERROR
+            if row['status'] == 'ready' and row.get('reason') == 'no_online_device':
+                return {k: row[k] for k in ('task_id', 'recipe', 'status', 'reason')}
             if building:
                 info = {k: row[k] for k in ("task_id", "recipe", "status")}
                 if row["status"] == "done":
@@ -269,6 +293,8 @@ def register(ctx):
             "done": "готово",
         }.get(result["status"], result["status"])
         text = f"{result['recipe']} · {result['task_id']} · {state}"
+        if result.get('reason') == 'no_online_device':
+            return text + ' · Нет связи с разрешёнными ПК. Диспетчер повторит проверку.'
         if result.get("operation") == "analysis" and result.get("clean") is True:
             return text + f" · Hermes Agent · ответ сохранён на сервере · {result['size']} байт"
         if result.get("clean") is True:
@@ -344,7 +370,7 @@ def register(ctx):
                 env={'HOME': root, 'LANG': 'C.UTF-8', 'PATH': '/usr/bin:/bin'},
             )
             if proc.returncode or len(proc.stdout) > 524288:
-                return failed
+                return _denial(proc, failed)
             data = json.loads(proc.stdout)
             if (data['status'] != 'done' or type(data['answer']) is not str
                     or not 0 < len(data['answer'].encode()) <= 65536

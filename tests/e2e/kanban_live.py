@@ -81,6 +81,28 @@ class QueueTests(unittest.TestCase):
         self.assertEqual([p.name for p in self.root.glob("*.db")], ["compute-kanban.db"])
         self.assertFalse(Path("/qa/profile/kanban.db").exists())
 
+    def test_offline_observation_expires_without_blocking_or_creating_runs(self):
+        from hermes_compute.controller.compute_kanban import Queue
+
+        q = Queue(self.root)
+        task = q.enqueue('build_debug', SNAPSHOT, KEY)
+        for _ in range(2):
+            q.observe_offline(task, True)
+        self.assertEqual(q.ready()[0]['reason'], 'no_online_device')
+        with self.native() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM task_runs').fetchone()[0], 0)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM compute_offline').fetchone()[0], 1)
+            conn.execute('UPDATE compute_offline SET observed=observed-91')
+            conn.commit()
+        self.assertNotIn('reason', q.get(task))
+        self.assertEqual(q.ready(), [q.get(task)])
+        q.observe_offline(task, True)
+        claim = q.claim(task)
+        self.assertNotIn('reason', claim)
+        q.block(claim, 'test')
+        q.retry(task)
+        self.assertNotIn('reason', q.get(task))
+
     def native(self):
         from hermes_cli import kanban_db_connect as kbc
 

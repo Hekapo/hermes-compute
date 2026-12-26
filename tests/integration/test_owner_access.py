@@ -59,6 +59,30 @@ class OwnerAccess(unittest.TestCase):
         self.assertIn('projects', self.call_catalog('second'))
         return self.origin('second')
 
+    def test_text_tools_distinguish_chat_denial_from_stale_device_grant(self):
+        self.enable(model=False)
+        share = self.root / 'model-share.json'
+        d.compute.save(share, dict(device='build', revision='0' * 32, model='demo', origins=[]))
+        config = dict(controller=str(CODE / 'src/hermes_compute/controller/dispatch.py'),
+                      root=str(self.root), enable_tools=True, enable_chat_reviews=True)
+        tools = {}
+        register(SimpleNamespace(get_config=config.get, register_command=lambda *a, **k: None,
+                                 register_tool=lambda **k: tools.update({k['name']: k['handler']})))
+        fields = dict(HERMES_SESSION_PROFILE='default', HERMES_SESSION_ID='saved', HERMES_SESSION_SOURCE='desktop')
+        with patch.dict(sys.modules, {'gateway.session_context': SimpleNamespace(bound_session_env=fields.get)}), \
+                patch.object(chat, '_launch_job') as launch:
+            for enabled, reason in [(False, 'operation_not_allowed_for_chat'), (True, 'model_grant_changed')]:
+                self.policy.unlink()
+                self.enable(model=enabled)
+                for name in ('compute_start', 'compute_delegate'):
+                    with self.subTest(name=name, reason=reason):
+                        reply = json.loads(tools[name]({'task': 'private test input'}))
+                        self.assertEqual(reply.get('reason'), reason, reply)
+                        self.assertEqual(set(reply), {'error', 'reason'})
+                        self.assertNotIn('private test input', str(reply))
+            launch.assert_not_called()
+            self.assertFalse((self.root / 'model-jobs').exists())
+
     def test_owner_catalog_in_two_chats_then_policy_revoked(self):
         self.assertEqual(self.call_catalog('second'), {'projects': []})
         self.enable()
