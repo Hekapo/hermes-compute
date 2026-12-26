@@ -8,7 +8,7 @@ from hermes_compute.projects import project_space as space
 from hermes_compute.repository import repo_view
 from hermes_compute.agents.project_agent import Editor
 from hermes_compute.network.routes import require
-from hermes_compute.common.wire import digest, packet, send
+from hermes_compute.common.wire import digest, send, worker_reply
 
 
 def describe(rule):
@@ -100,8 +100,10 @@ class Context:
     def receive(self, reader, writer, guard, attempt):
         import itertools
         for seq in itertools.count():
-            frame = packet(reader, bound=524288)
+            frame = worker_reply(reader, bound=524288)
             if frame.get('kind') != 'project-query':
+                require(frame.get('kind') == 'project-result' and type(frame.get('report')) is dict,
+                        'invalid project response')
                 return frame
             require(frame.get('attempt') == attempt and frame.get('seq') == seq and (self.browser is not None or seq < 32), 'wrong query')
             guard()

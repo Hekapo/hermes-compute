@@ -1,6 +1,8 @@
 """Offline public-tree checks, including negative privacy and link controls."""
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -16,6 +18,28 @@ class Publication(unittest.TestCase):
         self.doc = self.root / "README.md"
         self.doc.write_text("# Начало работы\n\n[назад](#начало-работы)\n")
         self.assertFalse(self.check(self.root, {"README.md"})[0])
+
+    def test_publication_detects_ignored_modules_without_printing_private_paths(self):
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        check = scripts / 'check_repository.py'
+        check.write_bytes((ROOT / 'scripts/check_repository.py').read_bytes())
+        (self.root / '.gitignore').write_text('*\n!/.gitignore\n!/README.md\n')
+
+        def verify():
+            return subprocess.run([sys.executable, '-IB', str(check)], capture_output=True, text=True)
+
+        self.assertEqual(verify().returncode, 0)
+        for folder in ('src/hermes_compute/agents', 'tests/unit'):
+            file = self.root / folder / 'private_local_name.py'
+            file.parent.mkdir(parents=True)
+            file.write_text('private_contents')
+            result = verify()
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn('ignored Python', result.stderr)
+            self.assertNotIn('private_', result.stdout + result.stderr)
+            file.unlink()
 
     def test_bad_path_fragment_and_unpublished_file(self):
         (self.root / "local.md").write_text("# Unpublished\n")

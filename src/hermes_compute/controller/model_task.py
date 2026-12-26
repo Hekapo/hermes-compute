@@ -18,12 +18,24 @@ from hermes_compute.common.wire import digest, packet, send
 
 MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:/-]{0,95}')
 LIMIT = 16 * 1024
+DEFAULT_OUTPUT_TOKENS = 8192
+
+
+class OutputLimit(ValueError):
+    """The model stopped at its output limit. Never publish partial text."""
+
+
+class Unconfirmed(ValueError):
+    """A previous request may have run; another send is not safe."""
 
 
 def validate(cfg):
-    require(type(cfg) is dict and set(cfg) == {'model', 'port'} and type(cfg['model']) is str
+    require(type(cfg) is dict and {'model', 'port'} <= set(cfg) <= {'model', 'port', 'max_tokens'}
+            and type(cfg['model']) is str
             and MODEL.fullmatch(cfg['model']) and type(cfg['port']) is int
             and 1024 <= cfg['port'] <= 65535, 'invalid local model')
+    tokens = cfg.get('max_tokens', DEFAULT_OUTPUT_TOKENS)
+    require(type(tokens) is int and 1 <= tokens <= 16384, 'invalid output budget')
     return cfg
 
 
@@ -122,7 +134,8 @@ def answer_text(text):
 
 def complete(cfg, text):
     check_task(text)
-    query = dict(model=cfg['model'], stream=False, max_tokens=2048, messages=[
+    validate(cfg)
+    query = dict(model=cfg['model'], stream=False, max_tokens=cfg.get('max_tokens', DEFAULT_OUTPUT_TOKENS), messages=[
         dict(role='system', content='Выполни одну подзадачу. Верни ответ или предложенный код. У тебя нет доступа к файлам и инструментам. Не утверждай, что выполнил команды.'),
         dict(role='user', content=text),
     ])
@@ -130,6 +143,8 @@ def complete(cfg, text):
     require(result.get('model', cfg['model']) == cfg['model'], 'unexpected model')
     choice, = result['choices']
     message = choice['message']
+    if choice.get('finish_reason') == 'length':
+        raise OutputLimit('model_output_limit')
     require(choice.get('finish_reason') == 'stop' and not message.get('tool_calls')
             and not message.get('function_call') and message.get('role', 'assistant') == 'assistant', 'not plain text')
     return answer_text(message['content'])
@@ -141,10 +156,16 @@ def ask(dev, route, model, text, before_send):
     with compute.connect(dev, route, time.monotonic() + 310) as (writer, reader, _):
         send(writer, op='model-task', owner=dev['owner'], model=model)
         ready = packet(reader, bound=1024)
-        require(ready == dict(kind='model-ready', model=model), 'model not ready')
+        if ready != dict(kind='model-ready', model=model):
+            raise AdmissionDenied('model_handshake_failed')
         before_send()
         send(writer, task=text)
         reply = packet(reader, bound=512 * 1024)
+        if reply.get('kind') == 'model-error':
+            require(reply == dict(kind='model-error', model=model, request=digest(text.encode()),
+                                  reason='model_output_limit'), 'wrong model receipt')
+            raise OutputLimit('model_output_limit')
+        require(reply.get('kind') == 'model-answer', 'unconfirmed model response')
         answer = answer_text(reply['answer'])
         require(reply == dict(kind='model-answer', model=model, request=digest(text.encode()),
                               answer=answer, sha256=digest(answer.encode())), 'wrong model receipt')
@@ -214,6 +235,19 @@ def acquire(stack, root, dev, registry):
         raise SlotBusy('busy host') from exc
 
 
+def _check_unresolved(folder, origin, model, task):
+    from hermes_compute.controller import fleet
+
+    # A previous binding is evidence against replay, never authorization to read an answer.
+    for path in folder.glob('*.json'):
+        row = decode(fleet._read(path, private=True))
+        if row.get('status') not in ('unknown', 'pending') or row.get('model') != model:
+            continue
+        revision = row.get('revision')
+        if revision and digest(json.dumps([origin, revision, model, task]).encode()) == path.stem:
+            raise Unconfirmed('outcome_unconfirmed')
+
+
 def delegate(root, origin, task):
     from hermes_compute.controller import dispatch as d
     import fcntl
@@ -233,10 +267,16 @@ def delegate(root, origin, task):
             path = d.private(folder) / (signature + '.json')
             if os.path.lexists(path):
                 saved = decode(fleet._read(path, private=True))
+                if saved == dict(id=signature, device=key, model=model, revision=binding(dev),
+                                 status='failed', reason='model_output_limit'):
+                    raise OutputLimit('model_output_limit')
+                if saved.get('status') in ('pending', 'unknown'):
+                    raise Unconfirmed('outcome_unconfirmed')
                 require(saved.get('id') == signature and saved.get('status') == 'done'
                         and saved.get('model') == model and saved.get('device') == key
                         and digest(answer_text(saved['answer']).encode()) == saved['sha256'], 'unconfirmed, no retry')
                 return saved
+            _check_unresolved(folder, origin, model, task)
             acquire(stack, root, dev, registry)
         samples, _ = d.compute.probe_workers({key: dev}, deadline=time.monotonic() + 8, inventory=True)
         row = samples.get(key)
@@ -250,9 +290,11 @@ def delegate(root, origin, task):
                          or meters.reasons(row['resources']) or profiles.reasons(dev.get('profile', {}), row['resources'])),
                 'unavailable or busy')
         route = row['connection']['route']
-        receipt = dict(id=signature, device=key, model=model, status='pending')
+        receipt = dict(id=signature, device=key, model=model, status='pending', revision=binding(dev))
+        published = None
 
         def before_send():
+            nonlocal published
             with fleet.transaction(root) as current:
                 live = d.devices(current)
                 require(permitted(root, live, origin) == (dev, model) and key not in d.reserved_devices(root, live)
@@ -264,19 +306,32 @@ def delegate(root, origin, task):
                 except BlockingIOError as exc:
                     raise SlotBusy('busy model') from exc
                 fleet._publish(path, None, receipt)
+                raw = fleet._read(path, private=True)
+                require(decode(raw) == receipt, 'changed receipt')
+                published = raw
 
-        answer = answer_text(ask(dev, route, model, task, before_send))
-        with fleet.transaction(root) as current:
-            # A revocation after sending must never look like a pre-send refusal.
-            try:
-                require(permitted(root, d.devices(current), origin) == (dev, model), 'revoked')
-            except AdmissionDenied as exc:
-                raise ValueError('revoked') from exc
-            raw = fleet._read(path, private=True)
-            require(decode(raw) == receipt, 'changed receipt')
-            result = dict(receipt, status='done', answer=answer, sha256=digest(answer.encode()))
-            fleet._publish(path, raw, result)
-            return result
+        try:
+            answer = answer_text(ask(dev, route, model, task, before_send))
+            with fleet.transaction(root) as current:
+                # A revocation after sending must never look like a pre-send refusal.
+                try:
+                    require(permitted(root, d.devices(current), origin) == (dev, model), 'revoked')
+                except AdmissionDenied as exc:
+                    raise ValueError('revoked') from exc
+                require(published is not None, 'missing send marker')
+                result = dict(id=signature, device=key, model=model, status='done', answer=answer,
+                              sha256=digest(answer.encode()))
+                fleet._publish(path, published, result)
+                return result
+        except Exception as exc:
+            # The per-device lock is still held. Only replace our exact pending marker.
+            if published is None and isinstance(exc, (EOFError, OSError)):
+                raise AdmissionDenied('model_handshake_failed') from exc
+            if published is not None and fleet._read(path, private=True) == published:
+                limited = isinstance(exc, OutputLimit)
+                fleet._publish(path, published, dict(receipt, status='failed' if limited else 'unknown',
+                               reason='model_output_limit' if limited else 'outcome_unconfirmed'))
+            raise
 
 
 if __name__ == '__main__':
@@ -284,8 +339,11 @@ if __name__ == '__main__':
         request = decode(sys.stdin.buffer.read(120000))
         require(set(request) == {'origin', 'task'} and len(sys.argv) == 2, 'invalid envelope')
         print(json.dumps(delegate(Path(sys.argv[1]), **request), ensure_ascii=False))
-    except AdmissionDenied as exc:
+    except (AdmissionDenied, OutputLimit, Unconfirmed) as exc:
         print(json.dumps({'denied': str(exc)}))
+        sys.exit(1)
+    except (EOFError, OSError):
+        print(json.dumps({'denied': 'outcome_unconfirmed'}))
         sys.exit(1)
     except SlotBusy:
         print(json.dumps({'denied': 'model_busy'}))

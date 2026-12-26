@@ -28,6 +28,18 @@ def packet(stream, *, bound=HEADER_LIMIT):
     return decode(line.decode("utf-8"))
 
 
+class WorkerError(ValueError):
+    """The peer reported an error, not proof that the task never ran."""
+
+
+def worker_reply(stream, *, bound=HEADER_LIMIT):
+    frame = packet(stream, bound=bound)
+    require(type(frame) is dict, 'invalid worker frame')
+    if frame.get('kind') == 'error':
+        raise WorkerError('worker_error')
+    return frame
+
+
 def send(stream, **fields):
     data = (
         json.dumps(fields, allow_nan=False, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

@@ -115,14 +115,27 @@ def _queue(root, record, local_seconds=None):
     path = folder(root) / (key + '.json')
     if os.path.lexists(path):
         previous = read(root, key)[2]
+        if previous['status'] == 'unknown':
+            return dict(job=key, status='unknown', reason='outcome_unconfirmed', replay_blocked=True, launch=False)
+        if previous['status'] == 'failed' and previous.get('reason') == 'model_output_limit':
+            return dict(job=key, status='failed', reason='model_output_limit', launch=False)
         return dict(job=key, status=previous['status'], launch=False)
     permission(root, record)
+    records = list(folder(root).glob('*.json'))
+    active = 0
+    for prior in records:
+        previous = decode(fleet._read(prior, private=True))
+        active += previous['status'] in ('queued', 'running')
+        # A new grant changes the exact job ID. It does not settle the old handoff.
+        if previous['status'] == 'unknown' and all(previous.get(field) == record.get(field)
+                for field in ('origin', 'project', 'snapshot', 'task', 'context', 'focus', 'parent', 'dialogue')):
+            require(previous['job'] == prior.stem and SHA.fullmatch(prior.stem), 'wrong job')
+            return dict(job=prior.stem, status='unknown', reason='outcome_unconfirmed',
+                        replay_blocked=True, launch=False)
     if local_seconds is not None and _prefer_local(root, record, local_seconds):
         return dict(status='local', launch=False, reason='short_or_no_speedup', submitted=False)
-    records = list(folder(root).glob('*.json'))
     require(len(records) < 1024, 'job quota')
-    active = [p for p in records if decode(fleet._read(p, private=True))['status'] in ('queued', 'running')]
-    require(len(active) < 8, 'queue full')
+    require(active < 8, 'queue full')
     fleet._publish(path, None, dict(record, job=key, status='queued', created=time.time_ns()))
     return dict(job=key, status='queued', launch=True)
 
@@ -212,6 +225,8 @@ def run(root, key):
             require(len(question['text'].encode()) <= 2048, 'question too long')
             status = question['status']
         transition(root, key, 'running', status=status, output=data, digest=fingerprint([key, data]), finished=time.time_ns())
+    except model_task.OutputLimit:
+        transition(root, key, current, status='failed', reason='model_output_limit', finished=time.time_ns())
     except model_task.AdmissionDenied as exc:
         transition(root, key, current, status='blocked', reason=str(exc), finished=time.time_ns())
     except Exception as exc:
@@ -219,7 +234,10 @@ def run(root, key):
             from hermes_compute.repository.source_channel import LocalUnavailable
             if isinstance(exc, LocalUnavailable):
                 state='blocked'
-        transition(root, key, current, status=state, reason=type(exc).__name__, finished=time.time_ns())
+        details: dict = dict(reason=type(exc).__name__)
+        if state == 'unknown':
+            details.update(reason='outcome_unconfirmed', diagnostic=type(exc).__name__, replay_blocked=True)
+        transition(root, key, current, status=state, finished=time.time_ns(), **details)
 
 
 QUESTIONS = ('needs_context', 'needs_files', 'needs_decision')
@@ -253,6 +271,13 @@ def reply(root, origin, job, answer):
 def result(root, origin, job):
     record = read(root, job)[2]
     require(record['origin'] == origin, 'not your result')
+    if record['status'] == 'unknown':
+        # A reauthorized chat may learn only that replay is unsafe, not old project details.
+        grant(root, origin)
+        if record['project']:
+            require(any(p['project'] == record['project'] for p in projects(root, origin)['projects']),
+                    'unapproved project')
+        return dict(status='unknown', job=job, reason='outcome_unconfirmed', replay_blocked=True)
     permission(root, record)
     response = dict(status=record['status'], job=job, project=record['project'])
     if record['status'] in QUESTIONS:

@@ -8,7 +8,7 @@ from hermes_compute.repository import repo_policy
 from hermes_compute.repository import source_git
 from hermes_compute.repository import source_tree as tree
 from hermes_compute.network.routes import ID, SHA, require
-from hermes_compute.common.wire import send, packet, digest
+from hermes_compute.common.wire import send, packet, digest, worker_reply
 
 
 def pages(writer, kind, rows):
@@ -20,7 +20,7 @@ def pages(writer, kind, rows):
 def receive(reader, kind, count):
     items=[]
     while True:
-        msg=packet(reader)
+        msg=worker_reply(reader) if kind=='want' else packet(reader)
         require(msg.get('kind')==kind and type(msg.get('items')) is list and len(msg['items'])<=256,'invalid page')
         if not msg['items']:
             return items
@@ -139,7 +139,7 @@ def controller(writer,reader,guard,view,rule,job,index,dev,stamp):
     guard()
     send(writer,op='source-agent',owner=dev['owner'],project=job['project'],model=job['grant'][2],
          scope=tree.signature(scope),size=index.size,count=len(index.hashes),workspace=selected,**stamp)
-    ready=packet(reader,bound=4096)
+    ready=worker_reply(reader,bound=4096)
     if ready==dict(kind='source-denied',**stamp):
         raise LocalUnavailable('insufficient local budget or missing Git')
     mode=ready['mode']

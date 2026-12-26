@@ -1,4 +1,5 @@
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -55,6 +56,53 @@ class ModelTask(unittest.TestCase):
                 request.return_value = {'choices': [choice]}
                 with self.assertRaises(ValueError):
                     m.complete(self.model, 'a problem')
+
+    def test_text_output_budget_and_truncation_are_explicit(self):
+        choice = dict(finish_reason='stop', message={'content': 'ok'})
+        with patch.object(self.m, 'http_json', return_value={'choices': [choice]}) as request:
+            self.assertEqual(self.m.complete(self.model, 'hello'), 'ok')
+            self.assertEqual(request.call_args.args[2]['max_tokens'], 8192)
+            self.m.complete(dict(self.model, max_tokens=4096), 'hello')
+            self.assertEqual(request.call_args.args[2]['max_tokens'], 4096)
+            for value in (True, 0, -1, 16385, '8192'):
+                with self.assertRaises(ValueError):
+                    self.m.validate(dict(self.model, max_tokens=value))
+            choice.update(finish_reason='length', message={'content': 'partial'})
+            with self.assertRaisesRegex(ValueError, 'model_output_limit'):
+                self.m.complete(self.model, 'hello')
+
+    def test_worker_limit_frame_is_bound_to_request_and_never_accepted_as_an_answer(self):
+        from contextlib import nullcontext
+        data = io.BytesIO()
+        policy = dict(local_model=self.model)
+        with patch.object(worker, 'exclusive', return_value=nullcontext()), \
+                patch.object(worker, 'regular', return_value=json.dumps(policy).encode()), \
+                patch.object(worker, 'resource_sample', return_value=({}, [])), \
+                patch.object(worker, 'OUT', data), patch.object(worker, 'IN', io.BytesIO(b'{"task":"hello"}\n')), \
+                patch.object(self.m, 'available', return_value=True), \
+                patch.object(self.m, 'http_json', return_value={'choices': [dict(finish_reason='length', message={'content':'partial'})]}):
+            from unittest.mock import Mock
+            worker.model_request(Mock(attempts=lambda: []), policy, dict(op='model-task', owner='a'*32, model='local-test'))
+        frames = data.getvalue().splitlines()
+        self.assertEqual(json.loads(frames[1]), dict(kind='model-error', model='local-test',
+                         request=digest(b'hello'), reason='model_output_limit'))
+        self.assertNotIn(b'partial', data.getvalue())
+        sent = io.BytesIO()
+
+        @contextmanager
+        def connect(*args):
+            yield sent, io.BytesIO(data.getvalue()), {}
+
+        with patch.object(d.compute, 'connect', connect):
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, 'model_output_limit'):
+                    self.m.delegate(self.root, self.origin, 'hello')
+            self.assertEqual(sent.getvalue().count(b'"task"'), 1)
+            with self.assertRaisesRegex(ValueError, 'wrong model receipt'):
+                self.m.ask(self.dev, 'lan', 'local-test', 'different', lambda: None)
+        record, = (self.root / 'model-jobs').glob('*.json')
+        self.assertEqual(d.load(record)['status'], 'failed')
+        self.assertNotIn('answer', d.load(record))
 
     def execute(self, task='hello', **kwargs):
         def ask(dev, route, model, text, before_send):
@@ -161,9 +209,36 @@ class ModelTask(unittest.TestCase):
         self.sample['attempts'] = []
         with self.assertRaises(EOFError):
             self.execute(fail=True)
-        with self.assertRaises(ValueError):
+        record, = (self.root / 'model-jobs').glob('*.json')
+        self.assertEqual(d.load(record)['status'], 'unknown')
+        with self.assertRaisesRegex(ValueError, 'outcome_unconfirmed'):
             self.execute()
         self.assertEqual(self.calls, 1)
+
+    def test_old_binding_still_blocks_lost_text_but_cannot_supply_a_result(self):
+        revision = '9'*32
+        key = digest(json.dumps([self.origin, revision, 'local-test', 'hello']).encode())
+        folder = self.root / 'model-jobs'
+        folder.mkdir(mode=0o700)
+        d.compute.save(folder / (key + '.json'), dict(id=key, model='local-test', device='test',
+                       revision=revision, status='unknown', reason='outcome_unconfirmed'))
+        with self.assertRaisesRegex(ValueError, 'outcome_unconfirmed'):
+            self.execute()
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(self.execute('other')['status'], 'done')
+
+    def test_failure_before_worker_readiness_does_not_create_send_marker(self):
+        @contextmanager
+        def refusal(*args):
+            yield io.BytesIO(), io.BytesIO(b'{"kind":"error"}\n'), {}
+
+        with patch.object(d.compute, 'connect', refusal):
+            with self.assertRaisesRegex(self.m.AdmissionDenied, 'model_handshake_failed'):
+                self.m.delegate(self.root, self.origin, 'hello')
+        with patch.object(self.m, 'ask', side_effect=EOFError):
+            with self.assertRaisesRegex(self.m.AdmissionDenied, 'model_handshake_failed'):
+                self.m.delegate(self.root, self.origin, 'hello')
+        self.assertFalse(list((self.root / 'model-jobs').glob('*.json')))
 
     def test_worker_refuses_unknown_fields_and_wrong_model(self):
         policy = dict(local_model=self.model)

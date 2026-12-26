@@ -73,6 +73,14 @@ def inspect_tree(root, names):
 
 
 def main():
+    # Discover ignored source names, never read or disclose unapproved contents.
+    ignored = subprocess.check_output(
+        ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--",
+         "src/hermes_compute/*.py", "tests/*.py"], cwd=ROOT)
+    if ignored:
+        print(f"Found {ignored.count(0)} ignored Python source(s) under package/tests; review locally",
+              file=sys.stderr)
+        return 1
     # Compare named files, not a recursive disk scan: the worktree can contain private state.
     raw = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT)
     files = {path.decode() for path in raw.split(b"\0") if path}

@@ -49,6 +49,47 @@ class Jobs(unittest.TestCase):
         self.assertFalse(self.j.submit(self.root, self.origin, 'no repeat')['launch'])
         self.j.run(self.root, key)
         self.ask.assert_called_once()
+        value = self.j.result(self.root, self.origin, key)
+        self.assertEqual(value.get('reason'), 'outcome_unconfirmed')
+        self.assertIs(value.get('replay_blocked'), True)
+        self.assertNotIn('answer', value)
+
+    def test_limit_is_a_terminal_failure_not_an_unknown_outcome(self):
+        key = self.j.submit(self.root, self.origin, 'large')['job']
+        self.ask.side_effect = model_task.OutputLimit('model_output_limit')
+        self.j.run(self.root, key)
+        result = self.j.result(self.root, self.origin, key)
+        self.assertEqual((result['status'], result.get('reason')), ('failed', 'model_output_limit'))
+        self.assertNotIn('answer', result)
+        self.assertFalse(self.j.submit(self.root, self.origin, 'large')['launch'])
+        self.ask.assert_called_once()
+
+    def test_rebinding_does_not_repeat_an_unresolved_request_or_disclose_old_output(self):
+        key = self.j.submit(self.root, self.origin, 'lost')['job']
+        self.ask.side_effect = EOFError
+        self.j.run(self.root, key)
+        with patch.object(self.j, 'grant', return_value=['test', '9'*32, 'demo']):
+            same = self.j.submit(self.root, self.origin, 'lost')
+            self.assertFalse(same['launch'])
+            self.assertEqual((same['job'], same['status']), (key, 'unknown'))
+            self.assertIs(same.get('replay_blocked'), True)
+            self.assertEqual(self.j.result(self.root, self.origin, key), dict(job=key, status='unknown',
+                             reason='outcome_unconfirmed', replay_blocked=True))
+            with self.assertRaises(ValueError):
+                self.j.result(self.root, 'b'*64, key)
+            self.assertTrue(self.j.submit(self.root, 'b'*64, 'lost')['launch'])
+            self.assertTrue(self.j.submit(self.root, self.origin, 'new')['launch'])
+        self.ask.assert_called_once()
+
+    def test_unconfirmed_match_precedes_local_advice_but_does_not_block_a_new_snapshot(self):
+        record = dict(project='sample', origin=self.origin, task='check', snapshot='a'*64,
+                      grant=['test', '1'*32, 'demo'])
+        with patch.object(self.j, 'permission'):
+            old = self.j._queue(self.root, record)['job']
+            self.j.transition(self.root, old, 'queued', status='unknown')
+            changed = dict(record, grant=['test', '2'*32, 'demo'])
+            self.assertEqual(self.j._queue(self.root, changed, 1)['status'], 'unknown')
+            self.assertTrue(self.j._queue(self.root, dict(changed, snapshot='b'*64))['launch'])
 
     def test_revoke_before_start(self):
         key = self.j.submit(self.root, self.origin, 'revoked')['job']

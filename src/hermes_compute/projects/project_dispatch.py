@@ -19,7 +19,7 @@ from hermes_compute.projects import project_wire as wire
 from hermes_compute.repository import repo_scope
 from hermes_compute.repository import source_tree
 from hermes_compute.network.routes import decode, require
-from hermes_compute.common.wire import digest, packet, send
+from hermes_compute.common.wire import digest, worker_reply, send
 
 
 def policy(root):
@@ -157,7 +157,7 @@ def exchange(writer, reader, guard, view, rule, job, files, dev, stamp, link):
     model = job['grant'][2]
     guard()
     send(writer, op='repo-agent', owner=dev['owner'], project=job['project'], model=model, hashes=job['hashes'], **stamp)
-    need = packet(reader, bound=262144)
+    need = worker_reply(reader, bound=262144)
     names = need['names']
     require(type(names) is list and sorted(set(names)) == names and set(names) <= files.keys()
             and need == dict(kind='need', names=names, storage=need['storage'], **stamp), 'foreign delta request')
@@ -274,14 +274,16 @@ def execute(root, job, *, sync_device=None):
                 guard()
                 send(writer, op='project-sync' if sync_device else 'project-agent', owner=dev['owner'], project=job['project'], model=model,
                      hashes=job['hashes'], **stamp)
-                need = packet(reader, bound=65536)
+                need = worker_reply(reader, bound=65536)
                 names = need['names']
                 require(type(names) is list and len(set(names)) == len(names) and set(names) <= files.keys()
                         and need == dict(kind='need', names=names, **stamp), 'foreign delta request')
                 guard()
                 require(space.manifest(space.capture(source(rule), rule['include'])) == job['hashes'], 'stale version')
                 send(writer, attempt=attempt, delta=wire.pack({k: files[k] for k in names}), task=job['task'])
-                receipt = packet(reader, bound=524288)
+                receipt = worker_reply(reader, bound=524288)
+                require(receipt.get('kind') == 'project-result' and type(receipt.get('report')) is dict,
+                        'invalid project response')
             report = receipt['report']
             sig = wire.signature(report)
             require(receipt == dict(kind='project-result', digest=sig, report=report)
@@ -293,7 +295,7 @@ def execute(root, job, *, sync_device=None):
                 target = folder(root) / ('sync-' + job['project'] + '.receipt')
                 fleet._publish(target, fleet._read(target, private=True) if target.exists() else None, proof)
                 send(writer, kind='saved', digest=sig, **stamp)
-                require(packet(reader, bound=1024) == dict(kind='clean', digest=sig, **stamp), 'unconfirmed sync')
+                require(worker_reply(reader, bound=1024) == dict(kind='clean', digest=sig, **stamp), 'unconfirmed sync')
                 return proof
             require(1 <= report['calls'] <= (32 if whole else 10), 'no agent run')
             events = report['events']
@@ -323,7 +325,7 @@ def execute(root, job, *, sync_device=None):
                         history_samples=len(history.get(key, [])[:5]), receipt=sig, **stamp)
             compute.durable(folder(root) / (job['job'] + '.receipt'), json.dumps(data, ensure_ascii=False).encode())
             send(writer, kind='saved', digest=sig, **stamp)
-            require(packet(reader, bound=1024) == dict(kind='clean', digest=sig, **stamp), 'cleanup not confirmed')
+            require(worker_reply(reader, bound=1024) == dict(kind='clean', digest=sig, **stamp), 'cleanup not confirmed')
         if not whole and 'directories' not in rule and (not virtual or details['mode'] == 'local'):
             activate(root, job['project'], rule, job['origin'], key)
         return dict(data, clean=True)

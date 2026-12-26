@@ -628,6 +628,7 @@ def configure_model(argv):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--model')
     parser.add_argument('--port', type=int)
+    parser.add_argument('--max-tokens', type=int)
     parser.add_argument('--clear', action='store_true')
     args = parser.parse_args(argv)
     with exclusive():
@@ -637,10 +638,13 @@ def configure_model(argv):
         store.check()
         require(not store.attempts(), 'unreconciled attempts')
         if args.clear:
-            require(args.model is None and args.port is None, 'unexpected endpoint')
+            require(args.model is None and args.port is None and args.max_tokens is None, 'unexpected endpoint')
             cfg.pop('local_model', None)
         else:
-            config = model_task.validate(dict(model=args.model, port=args.port))
+            config = dict(model=args.model, port=args.port)
+            if args.max_tokens is not None:
+                config['max_tokens'] = args.max_tokens
+            model_task.validate(config)
             require(model_task.available(config), 'local model not listed')
             cfg['local_model'] = config
         require(len(json.dumps(cfg).encode()) <= 32768, 'policy size')
@@ -664,7 +668,12 @@ def model_request(store, policy, req):
             send(OUT, kind='model-ready', model=cfg['model'])
             request = packet(IN, bound=120000)
             require(set(request) == {'task'}, 'text only')
-            answer = model_task.complete(cfg, request['task'])
+            try:
+                answer = model_task.complete(cfg, request['task'])
+            except model_task.OutputLimit:
+                send(OUT, kind='model-error', model=cfg['model'], request=digest(request['task'].encode()),
+                     reason='model_output_limit')
+                return
             send(OUT, kind='model-answer', model=cfg['model'], request=digest(request['task'].encode()),
                  answer=answer, sha256=digest(answer.encode()))
     finally:

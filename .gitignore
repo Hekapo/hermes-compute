@@ -23,6 +23,7 @@
 !/src/hermes_compute/__main__.py
 !/src/hermes_compute/agents/
 !/src/hermes_compute/agents/__init__.py
+!/src/hermes_compute/agents/agent_chat.py
 !/src/hermes_compute/agents/agent_runs.py
 !/src/hermes_compute/agents/agent_session.py
 !/src/hermes_compute/agents/managed_session.py
@@ -154,6 +155,7 @@
 !/tests/unit/__init__.py
 !/tests/unit/test_activity.py
 !/tests/unit/test_admission.py
+!/tests/unit/test_agent_chat.py
 !/tests/unit/test_agent_session.py
 !/tests/unit/test_android.py
 !/tests/unit/test_compute_jobs.py

@@ -104,6 +104,10 @@ Worker поддерживает локальную настройку `local-mod
 
 При каждом поручении диспетчер проверяет чат, устройство, нагрузку, паузу, модель и общий слот. До передачи текста он повторно проверяет разрешение. Контроллер хранит квитанцию и ответ в приватном `model-jobs`, а не на чужом диске. При идентичном запросе он возвращает проверенный ответ. Если после передачи исход неизвестен, запись `pending` блокирует повтор. Не удаляйте её без сверки. Эта версия не возобновляет оборванную генерацию. Она не запускает второй запрос на другой модели.
 
+The text Worker requests up to 8192 output tokens by default. Set `--max-tokens` (1–16384) alongside `local-model --model NAME --port PORT` to fit the local server. The 64 KiB answer limit still applies. A verified `model_output_limit` is a failure, never a partial success. Update the Worker as well as the controller to receive this explicit signal.
+
+`model_handshake_failed` precedes text transmission. After transmission, `unknown` with `outcome_unconfirmed` blocks replay. A crash may leave a `pending` marker with the same protection. A new device grant does not authorize reading old answers. Do not remove markers or resubmit unconfirmed work.
+
 ## Как читать состояние
 
 Worker опрашивает `/v1/models` на настроенном локальном порту. Панель показывает до восьми разных имён из текущего ответа, а не из списка разрешений. Для модели контроллера Compute использует локальный порт из настроек запуска агента. Смена модели на том же порту не требует редактирования панели. Диспетчер не перебирает неизвестные порты. Другая модель не наследует разрешение предыдущей.

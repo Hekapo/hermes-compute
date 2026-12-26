@@ -9,6 +9,20 @@ from hermes_compute.worker import worker_main
 
 
 class ProjectDispatch(unittest.TestCase):
+    def test_worker_error_is_not_a_missing_result_key(self):
+        import io
+        from hermes_compute.repository import repo_context
+        reader = io.BytesIO(b'{"kind":"error","reason":"ValueError"}\n')
+        with self.assertRaisesRegex(ValueError, 'worker_error'):
+            repo_context.Context.receive(None, reader, io.BytesIO(), lambda: None, 'a'*32)
+
+    def test_worker_error_never_echoes_arbitrary_details(self):
+        import io
+        from hermes_compute.repository import repo_context
+        reader = io.BytesIO(b'{"kind":"error","reason":"private detail"}\n')
+        with self.assertRaisesRegex(ValueError, '^worker_error$'):
+            repo_context.Context.receive(None, reader, io.BytesIO(), lambda: None, 'a'*32)
+
     def test_idle_sync_coalesces_changes_and_never_queries_inactive_projects(self):
         from hermes_compute.projects import project_dispatch as pd
         self.assertTrue(hasattr(pd, 'IdleSync'), 'no idle sync')
