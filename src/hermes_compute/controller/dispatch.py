@@ -1424,6 +1424,20 @@ def measure_device(root, key, revision):
         return dict(_link_public(record, route, now), id=key, revision=revision)
 
 
+def _dashboard_history(board, *, optional=False):
+    # Queue and telemetry are independent GETs. Retry only the local read,
+    # never a remote probe, job submission, claim or other mutation.
+    for attempt in range(5):
+        try:
+            return board.recent()
+        except board.Busy:
+            if attempt == 4:
+                if optional:
+                    return None
+                raise
+            time.sleep(0.05)
+
+
 def monitor(root, board):
     import socket
 
@@ -1433,8 +1447,7 @@ def monitor(root, board):
 
     deadline = time.monotonic() + 10
     registry = devices(load(root / "devices.json"))
-    rules = registered(root)
-    recent = board.recent()
+    recent = _dashboard_history(board, optional=True) if board is not None else None
     plans = {}
     cards = []
     pending = []
@@ -1547,6 +1560,10 @@ def monitor(root, board):
         if link_info is not None:
             card["link"] = link_info
         cards.append(card)
+    # Without history we cannot safely advertise plans or existing task IDs.
+    if recent is None:
+        return dict(server=local, devices=cards, pending=pending, plans={}, checked=int(time.time()))
+    rules = registered(root)
     for name in rules:
         require(RECIPE.fullmatch(name), "invalid recipe")
         try:
@@ -1612,7 +1629,7 @@ def overview(root, board):
     names = sorted(registered(root))
     require(all(RECIPE.fullmatch(name) for name in names), "bad recipes")
     tasks = []
-    for row in board.recent():
+    for row in _dashboard_history(board):
         summary = _summary(root, row)
         directory = root / "results" / row["task_id"]
         reserved = directory / "reservation.json"
@@ -1727,6 +1744,12 @@ def _command(root, args):
         os.environ[key] = str(private(folder))
     from hermes_compute.controller.compute_kanban import Queue
 
+    if args.action == "monitor":
+        try:
+            board = Queue(private(root / "board"))
+        except Queue.Busy:
+            board = None
+        return monitor(root, board)
     board = open_queue(Queue, private(root / "board"))
     if args.action in ("plan", "auto"):
         return automatic(
@@ -1746,8 +1769,6 @@ def _command(root, args):
         return status(root, board, args.value)
     if args.action == "retry":
         return retry(root, board, args.value)
-    if args.action == "monitor":
-        return monitor(root, board)
     if args.action == "overview":
         return overview(root, board)
     if args.action == "watch":

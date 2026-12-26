@@ -1,6 +1,7 @@
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -270,6 +271,56 @@ class Monitor(unittest.TestCase):
         self.assertFalse(plan["pinned"])
         self.assertIsNone(plan["existing"])
         self.assertEqual(plan["reasons"]["b"], ["not_assigned"])
+
+    def test_offline_device_does_not_consume_another_workers_probe_budget(self):
+        started = threading.Event()
+
+        def probe(args, device):
+            if device['id'] == 'a':
+                self.assertTrue(started.wait(1), 'the second probe waited for the offline worker')
+                raise EOFError()
+            started.set()
+            return self.reading(4)
+
+        with patch.object(compute, 'request', side_effect=probe):
+            cards = self.monitor()['devices']
+        self.assertEqual([(x['id'], x['status']) for x in cards],
+                         [('a', 'offline'), ('b', 'ready'), ('c', 'ready')])
+
+    def test_exhausted_observation_budget_is_not_an_offline_verdict(self):
+        with patch.object(compute, 'request', side_effect=EOFError()), \
+             patch.object(compute.time, 'monotonic', side_effect=[1.0, 3.0]):
+            _, failed = compute.probe_workers({'a': self.registry[0]}, deadline=2, monitor=True)
+        self.assertEqual(failed, {'a': ['unchecked']})
+
+    def test_dashboard_reads_retry_only_queue_contention_not_jobs_or_probes(self):
+        class Busy(BlockingIOError):
+            pass
+
+        self.board.Busy = Busy
+        self.board.recent.side_effect = [Busy(), [], Busy(), []]
+        with patch.object(d.time, 'sleep'), patch.object(compute, 'request', return_value=self.reading(4)) as send:
+            self.assertEqual(self.monitor()['devices'][0]['status'], 'ready')
+            self.assertEqual(d.overview(self.root, self.board)['tasks'], [])
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(self.board.recent.call_count, 4)
+        self.board.enqueue.assert_not_called()
+        self.board.claim.assert_not_called()
+        self.board.recent.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            self.monitor()
+
+    def test_busy_board_never_fabricates_empty_history_or_hides_telemetry(self):
+        self.board.Busy = BlockingIOError
+        self.board.recent.side_effect = BlockingIOError()
+        with patch.object(d.time, 'sleep'), patch.object(compute, 'request', return_value=self.reading(4)):
+            for board in (self.board, None):
+                result = d.monitor(self.root, board)
+                self.assertEqual(result['devices'][0]['status'], 'ready')
+                self.assertEqual(result['plans'], {})
+            with self.assertRaises(BlockingIOError):
+                d.overview(self.root, self.board)
+        self.assertLessEqual(self.board.recent.call_count, 12)
 
     def test_budget_distinguishes_unchecked_from_offline(self):
         with patch.object(compute, "request") as send:

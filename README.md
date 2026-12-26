@@ -98,6 +98,7 @@ Git записывает в коммит имя и почту автора и к
 | --- | --- |
 | [Начало работы](docs/getting-started.md) | Выбор режима, сборка, первая проверка и подключение |
 | [Архитектура](docs/architecture.md) | Границы доступа, потоки данных и платформенные ограничения |
+| [Proposed roadmap](docs/roadmap.md) | What to keep, which alternatives to compare, and how to measure the benefit before expanding |
 | [Автономное ядро](docs/core.md) | Команды, рабочие каталоги и локальная проверка |
 | [Установка Worker](docs/installation.md) | Командная строка, проверка, обновление и удаление |
 | [Linux](installers/linux/README.md) · [Windows](installers/windows/README.md) | Сборка и использование мастеров установки |

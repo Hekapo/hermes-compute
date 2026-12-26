@@ -571,6 +571,21 @@ def probe_workers(registry, route=None, *, deadline=None, monitor=False, report=
 
     reasons = {}
     samples = {}
+    # A slow SSH handshake must not spend the observation window of another host.
+    # Keep admission checks and output order identical to the single-device path.
+    if monitor and len(registry) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def observe(item):
+            key, device = item
+            return probe_workers({key: device}, route, deadline=deadline, monitor=True,
+                                 report=report, transfer_bytes=transfer_bytes, inventory=inventory)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(registry))) as pool:
+            for rows, failures in pool.map(observe, registry.items()):
+                samples.update(rows)
+                reasons.update(failures)
+        return samples, reasons
     local_host = socket.gethostname().casefold()
     for key, device in registry.items():
         if device_state(device) != "active":
@@ -606,7 +621,8 @@ def probe_workers(registry, route=None, *, deadline=None, monitor=False, report=
                 require(reading["connection"]["route"] == selected, "unexpected route")
             samples[key] = reading
         except (ValueError, OSError, EOFError, sp.SubprocessError, KeyError, TypeError) as exc:
-            reasons[key] = ["unavailable"]
+            expired = monitor and deadline is not None and time.monotonic() >= deadline
+            reasons[key] = ["unchecked" if expired else "unavailable"]
             if report:
                 report("probe", exc, device=key)
     return samples, reasons
