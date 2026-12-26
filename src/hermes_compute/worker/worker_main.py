@@ -690,6 +690,8 @@ def project_request(store, policy, req):
     def check():
         require(policy == decode(regular(POLICY, 32768)) and not store.attempts()
                 and not resource_sample(policy)[1], 'unavailable')
+        if req['op'] == 'project-recover':
+            return  # Receipt retrieval does not require the model server.
         inv = model_task.discover(cfg)
         require(inv['approved'] and inv['busy'] is not True, 'model unavailable')
 
@@ -739,7 +741,7 @@ def serve():
     req = packet(IN)
     require(req["owner"] == policy["owner"], "not registered")
     op = req["op"]
-    if op in ('project-agent', 'project-sync', 'repo-agent', 'source-agent'):
+    if op in ('project-agent', 'project-sync', 'repo-agent', 'source-agent', 'project-recover'):
         project_request(store, policy, req)
         return
     if op == 'model-task':

@@ -285,6 +285,10 @@ rows = [{ recipe: 'hello', task_id: 't_01234567', status: 'ready', reason: 'no_o
 await client.refetchQueries()
 await wait(() => document.querySelector('.hc-job'))
 assert.match(document.querySelector('.hc-job').textContent, /Нет связи с разрешёнными ПК/)
+rows = [{ recipe: 'hello', task_id: 't_01234567', status: 'blocked' }]
+await client.refetchQueries()
+await wait(() => document.querySelector('.hc-job')?.textContent.includes('Нужна проверка'))
+assert.doesNotMatch(document.querySelector('.hc-job').textContent, /Нет связи с разрешёнными ПК/)
 rows = [
   {
     recipe: 'hello',
@@ -318,6 +322,10 @@ inventory = {
 await client.refetchQueries()
 await wait(() => document.body.textContent.includes('Нет связи'))
 assert.deepEqual(badges(), ['Нет связи'])
+inventory = { ...inventory, devices: [{ ...inventory.devices[0], status: 'unchecked' }] }
+await client.refetchQueries()
+await wait(() => badges()[0] === 'Не проверен')
+assert.doesNotMatch(cards()[0].textContent, /Нет связи|Проверьте питание/)
 assertSimplePane()
 inventory = { ...inventory, devices: [] }
 await client.refetchQueries()

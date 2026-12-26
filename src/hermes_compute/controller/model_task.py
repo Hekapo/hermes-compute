@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 from contextlib import ExitStack
@@ -153,37 +154,58 @@ def complete(cfg, text):
 def ask(dev, route, model, text, before_send):
     from hermes_compute.controller import compute
 
-    with compute.connect(dev, route, time.monotonic() + 310) as (writer, reader, _):
-        send(writer, op='model-task', owner=dev['owner'], model=model)
-        ready = packet(reader, bound=1024)
-        if ready != dict(kind='model-ready', model=model):
-            raise AdmissionDenied('model_handshake_failed')
-        before_send()
-        send(writer, task=text)
-        reply = packet(reader, bound=512 * 1024)
-        if reply.get('kind') == 'model-error':
-            require(reply == dict(kind='model-error', model=model, request=digest(text.encode()),
-                                  reason='model_output_limit'), 'wrong model receipt')
-            raise OutputLimit('model_output_limit')
-        require(reply.get('kind') == 'model-answer', 'unconfirmed model response')
-        answer = answer_text(reply['answer'])
-        require(reply == dict(kind='model-answer', model=model, request=digest(text.encode()),
-                              answer=answer, sha256=digest(answer.encode())), 'wrong model receipt')
-        return answer
+    verified = None
+    try:
+        with compute.connect(dev, route, time.monotonic() + 310) as (writer, reader, _):
+            send(writer, op='model-task', owner=dev['owner'], model=model)
+            ready = packet(reader, bound=1024)
+            if ready != dict(kind='model-ready', model=model):
+                raise AdmissionDenied('model_handshake_failed')
+            before_send()
+            send(writer, task=text)
+            reply = packet(reader, bound=512 * 1024)
+            if reply.get('kind') == 'model-error':
+                require(reply == dict(kind='model-error', model=model, request=digest(text.encode()),
+                                      reason='model_output_limit'), 'wrong model receipt')
+                raise OutputLimit('model_output_limit')
+            require(reply.get('kind') == 'model-answer', 'unconfirmed model response')
+            answer = answer_text(reply['answer'])
+            require(reply == dict(kind='model-answer', model=model, request=digest(text.encode()),
+                                  answer=answer, sha256=digest(answer.encode())), 'wrong model receipt')
+            verified = answer
+    except (OSError, EOFError, ValueError, subprocess.TimeoutExpired):
+        # A connection close error cannot invalidate an already verified full text frame.
+        if verified is None:
+            raise
+    return verified
 
 
 def binding(dev):
-    # A pause temporarily disables the grant. Changing identity or routes invalidates it.
+    # Runtime limits are enforced at admission, not part of the trusted endpoint.
     from hermes_compute.controller import fleet
+    from hermes_compute.common import profiles
 
-    return fleet.revision({k: v for k, v in dev.items() if k != 'control'})
+    identity = {k: v for k, v in dev.items() if k not in ('control', 'profile')}
+    policy = profiles.validate(dev.get('profile', {}))
+    for field in ('holds', 'cpu_max', 'gpu_max', 'ram_min_mib', 'route_costs'):
+        policy.pop(field, None)
+    policy.update(protect_game=False, protect_model=False)
+    if policy != profiles.validate({}):
+        identity['profile'] = policy
+    return fleet.revision(identity)
+
+
+def matches_binding(dev, expected):
+    from hermes_compute.controller import fleet
+    # Existing full-profile pins remain valid only for the exact originally approved profile.
+    return binding(dev) == expected or fleet.revision({k: v for k, v in dev.items() if k != 'control'}) == expected
 
 
 class AdmissionDenied(ValueError):
     """A known policy rejection, not a transport failure."""
 
 
-def permitted(root, registry, origin):
+def permitted(root, registry, origin, *, with_revision=False):
     from hermes_compute.controller import compute
     from hermes_compute.controller import fleet
     from hermes_compute.controller import owner_access
@@ -196,12 +218,14 @@ def permitted(root, registry, origin):
     if origin not in grant['origins'] and not owner_access.allowed(root, origin, 'model'):
         raise AdmissionDenied('operation_not_allowed_for_chat')
     dev = registry.get(grant['device'])
-    if dev is None or binding(dev) != grant['revision']:
+    if dev is None or not matches_binding(dev, grant['revision']):
         raise AdmissionDenied('model_grant_changed')
     if (compute.device_state(dev) != 'active'
             or profiles.permissions(dev.get('profile', {})).get('compute') is not True
             or any(r.get('local') for r in dev['routes'])):
         raise AdmissionDenied('model_device_disabled')
+    if with_revision:
+        return dev, grant['model'], grant['revision']
     return dev, grant['model']
 
 
@@ -259,15 +283,15 @@ def delegate(root, origin, task):
     with ExitStack() as stack:
         with fleet.transaction(root) as cfg:
             registry = d.devices(cfg)
-            dev, model = permitted(root, registry, origin)
+            dev, model, revision = permitted(root, registry, origin, with_revision=True)
             key = dev['id']
-            signature = digest(json.dumps([origin, binding(dev), model, task]).encode())
+            signature = digest(json.dumps([origin, revision, model, task]).encode())
             folder = root / 'model-jobs'
             folder.mkdir(mode=0o700, exist_ok=True)
             path = d.private(folder) / (signature + '.json')
             if os.path.lexists(path):
                 saved = decode(fleet._read(path, private=True))
-                if saved == dict(id=signature, device=key, model=model, revision=binding(dev),
+                if saved == dict(id=signature, device=key, model=model, revision=revision,
                                  status='failed', reason='model_output_limit'):
                     raise OutputLimit('model_output_limit')
                 if saved.get('status') in ('pending', 'unknown'):
@@ -290,14 +314,15 @@ def delegate(root, origin, task):
                          or meters.reasons(row['resources']) or profiles.reasons(dev.get('profile', {}), row['resources'])),
                 'unavailable or busy')
         route = row['connection']['route']
-        receipt = dict(id=signature, device=key, model=model, status='pending', revision=binding(dev))
+        receipt = dict(id=signature, device=key, model=model, status='pending', revision=revision)
         published = None
 
         def before_send():
             nonlocal published
             with fleet.transaction(root) as current:
                 live = d.devices(current)
-                require(permitted(root, live, origin) == (dev, model) and key not in d.reserved_devices(root, live)
+                require(permitted(root, live, origin, with_revision=True) == (dev, model, revision)
+                        and key not in d.reserved_devices(root, live)
                         and d.compute.available_route(dev) == route, 'changed before send')
                 flag = os.open(folder / (key + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
                 stack.callback(os.close, flag)
@@ -315,7 +340,7 @@ def delegate(root, origin, task):
             with fleet.transaction(root) as current:
                 # A revocation after sending must never look like a pre-send refusal.
                 try:
-                    require(permitted(root, d.devices(current), origin) == (dev, model), 'revoked')
+                    require(permitted(root, d.devices(current), origin, with_revision=True) == (dev, model, revision), 'revoked')
                 except AdmissionDenied as exc:
                     raise ValueError('revoked') from exc
                 require(published is not None, 'missing send marker')

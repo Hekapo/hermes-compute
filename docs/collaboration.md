@@ -108,6 +108,16 @@ The text Worker requests up to 8192 output tokens by default. Set `--max-tokens`
 
 `model_handshake_failed` precedes text transmission. After transmission, `unknown` with `outcome_unconfirmed` blocks replay. A crash may leave a `pending` marker with the same protection. A new device grant does not authorize reading old answers. Do not remove markers or resubmit unconfirmed work.
 
+### Recovery and retention
+
+Read `compute_result` with the original job ID in the original chat. After a lost connection, the controller checks a saved text receipt or a project checkpoint. With an updated Worker it can request the original project report by attempt, snapshot and task digest. This request never starts the model. The Worker keeps the report until the controller saves it and acknowledges that exact report. The controller checks permissions again before returning the answer.
+
+`recovered` is read-only. It does not authorize applying changes, answering a question or starting another attempt. For project results, only `clean: true` confirms cleanup. Missing evidence, a changed grant or an old job without a recovery marker cannot produce a recovered answer. An interrupted generation without a saved result is not resumable.
+
+At 1024 active-history records, the next submission moves the oldest finished records and their receipts into a private archive, targeting 768 records before admission. This frees queue slots, not disk space. The controller retains the original IDs, answers and replay protection. It never rotates unresolved jobs, pending questions or active work.
+
+New model grants bind the device identity, owner, executable, routes, role and peer settings. Load thresholds, protection switches, route costs and temporary holds affect live admission rather than the binding. Existing full-profile grants remain valid for the exact approved profile. Never repin a changed host or route automatically.
+
 ## Как читать состояние
 
 Worker опрашивает `/v1/models` на настроенном локальном порту. Панель показывает до восьми разных имён из текущего ответа, а не из списка разрешений. Для модели контроллера Compute использует локальный порт из настроек запуска агента. Смена модели на том же порту не требует редактирования панели. Диспетчер не перебирает неизвестные порты. Другая модель не наследует разрешение предыдущей.

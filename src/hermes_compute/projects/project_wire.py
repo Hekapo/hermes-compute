@@ -5,7 +5,7 @@ import os
 import shutil
 from pathlib import Path
 
-from hermes_compute.network.routes import ID, NAME, SHA, require
+from hermes_compute.network.routes import ID, NAME, SHA, decode, require
 from hermes_compute.common.wire import digest, packet, send
 from hermes_compute.controller import model_task
 from hermes_compute.agents import project_agent
@@ -78,6 +78,8 @@ def repository_run(base, req, payload, endpoint, settings, check, reader, writer
 
 def serve(reader, writer, req, settings, endpoint, check):
     from hermes_compute.projects import project_space as space
+    if req.get('op') == 'project-recover':
+        return _recover(reader, writer, req, settings, endpoint, check)
     whole = req.get('op') == 'source-agent'
     if not whole:
         check_open(req, settings, endpoint['model'])
@@ -127,12 +129,35 @@ def serve(reader, writer, req, settings, endpoint, check):
             require(not os.path.lexists(work), 'workspace cleanup failed')
     report.update(snapshot=req['snapshot'], task=digest(payload['task'].encode()))
     path = results / (attempt + '.json')
-    raw = json.dumps(report, ensure_ascii=False).encode()
+    raw = json.dumps(dict(project=project, policy=signature(settings), report=report,
+                          digest=signature(report)), ensure_ascii=False).encode()
     with path.open('xb') as f:
         f.write(raw)
         f.flush()
         os.fsync(f.fileno())
     require(repo_policy.budget(settings, base)['stored'] <= limits['quota'], 'quota exhausted')
+    _deliver(reader, writer, path, raw, report, stamp)
+
+
+def _recover(reader, writer, req, settings, endpoint, check):
+    require(set(req) == {'op', 'owner', 'attempt', 'project', 'model', 'snapshot', 'task'}
+            and ID.fullmatch(req['attempt']) and SHA.fullmatch(req['snapshot']) and SHA.fullmatch(req['task'])
+            and req['model'] == endpoint['model'] and req['project'] in settings['projects'], 'invalid recovery')
+    check()
+    base = settings_root(settings)
+    path = base / 'Results' / (req['attempt'] + '.json')
+    require(not any((base / 'Workspaces').iterdir()) and path.resolve(strict=True) == path
+            and path.is_file() and path.stat().st_nlink == 1 and path.stat().st_size <= 1 << 20, 'unsafe result')
+    raw = path.read_bytes()
+    record = decode(raw)
+    report = record['report']
+    require(record['project'] == req['project'] and record['policy'] == signature(settings)
+            and signature(report) == record['digest'] and report['calls'] > 0
+            and all(report[k] == req[k] for k in ('attempt', 'snapshot', 'model', 'task')), 'foreign result')
+    _deliver(reader, writer, path, raw, report, dict(attempt=req['attempt'], snapshot=req['snapshot']))
+
+
+def _deliver(reader, writer, path, raw, report, stamp):
     receipt = signature(report)
     send(writer, kind='project-result', report=report, digest=receipt)
     require(packet(reader, bound=1024) == dict(kind='saved', digest=receipt, **stamp), 'no durable receipt')

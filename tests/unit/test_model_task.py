@@ -39,6 +39,44 @@ class ModelTask(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_safe_profile_changes_keep_grant_without_relaxing_runtime_checks(self):
+        dev: dict = dict(self.dev, profile=dict(cpu_max=51, protect_game=True, protect_model=True))
+        self.assertEqual(self.m.binding(dev), self.m.binding(self.dev))
+        self.assertEqual(self.m.permitted(self.root, {'test': dev}, self.origin)[0], dev)
+        paused = dict(dev, profile=dict(dev['profile'], holds=['compute']))
+        with self.assertRaisesRegex(self.m.AdmissionDenied, 'model_device_disabled'):
+            self.m.permitted(self.root, {'test': paused}, self.origin)
+        for change in (dict(host='different'), dict(owner='b'*32), dict(user='other'),
+                       dict(routes=[dict(name='lan', alias='elsewhere')]),
+                       dict(profile=dict(route_links={'lan': 'eth0'}))):
+            with self.assertRaisesRegex(self.m.AdmissionDenied, 'model_grant_changed'):
+                self.m.permitted(self.root, {'test': dict(dev, **change)}, self.origin)
+        profile: dict = dict(mode='compute-agent', peer=dict(address='100.100.100.100', port=5000,
+                       recipes={'review':'f'*64}), protect_game=False, protect_model=False)
+        dual = dict(self.dev, profile=profile)
+        self.assertEqual(self.m.binding(dual), d.fleet.revision(dual))
+        self.assertEqual(self.m.binding(dual), self.m.binding(dict(dual, profile=dict(profile, holds=['agent'], gpu_max=60))))
+        self.assertNotEqual(self.m.binding(dual), self.m.binding(dict(dual, profile=dict(profile, peer=dict(profile['peer'], port=5001)))))
+
+    def test_completed_frame_survives_transport_close_error_without_replay(self):
+        answer = 'verified answer'
+        frame = dict(kind='model-answer', answer=answer, sha256=digest(answer.encode()),
+                     request=digest(b'hello'), model='local-test')
+        sent = io.BytesIO()
+        @contextmanager
+        def connect(*args):
+            ready = dict(kind='model-ready', model='local-test')
+            yield sent, io.BytesIO((json.dumps(ready)+'\n'+json.dumps(frame)+'\n').encode()), {}
+            raise BrokenPipeError('lost after the answer')
+        with patch.object(d.compute, 'connect', connect):
+            for _ in range(2):
+                try:
+                    result = self.m.delegate(self.root, self.origin, 'hello')
+                except BrokenPipeError:
+                    self.fail('verified frame lost during teardown')
+                self.assertEqual(result['answer'], answer)
+            self.assertEqual(sent.getvalue().count(b'"task"'), 1)
+
     def test_limit_no_tools_no_redirect(self):
         m = self.m
         for cfg in [dict(self.model, port=True), dict(self.model, host='other'), dict(self.model, model='../x')]:

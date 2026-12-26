@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import statistics
+import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -35,18 +36,49 @@ def lock(root):
         yield
 
 
+def _archive(root):
+    path = folder(root) / 'archive'
+    path.mkdir(mode=0o700, exist_ok=True)
+    return d.private(path)
+
+
+def _rotate(root, records, terminal):
+    # Called only under the queue lock. Preserve exact receipts and replay keys.
+    if len(records) < 1024:
+        return
+    require(len(terminal) > len(records) - 1024, 'job quota')
+    archive = _archive(root)
+    for _, path in sorted(terminal)[:len(records) - 768]:
+        # Move the record last: an interruption cannot remove its replay key.
+        for suffix in ('.handoff', '.receipt', '.clean', '.json'):
+            source = path.with_suffix(suffix)
+            if not os.path.lexists(source):
+                continue
+            destination = archive / source.name
+            require(not os.path.lexists(destination), 'archive collision')
+            fleet._read(source, private=True)
+            source.rename(destination)
+    fleet._sync_directory(archive)
+    fleet._sync_directory(archive.parent)
+
+
 def read(root, key):
     require(type(key) is str and SHA.fullmatch(key), 'invalid id')
     path = folder(root) / (key + '.json')
-    raw = fleet._read(path, private=True)
+    try:
+        raw = fleet._read(path, private=True)
+    except FileNotFoundError:
+        path = _archive(root) / path.name
+        raw = fleet._read(path, private=True)
     value = decode(raw)
     require(value['job'] == key, 'wrong job')
     return path, raw, value
 
 
 def grant(root, origin):
-    dev, model = model_task.permitted(root, d.devices(d.load(root / 'devices.json')), origin)
-    return [dev['id'], model_task.binding(dev), model]
+    dev, model, revision = model_task.permitted(root, d.devices(d.load(root / 'devices.json')), origin,
+                                               with_revision=True)
+    return [dev['id'], revision, model]
 
 
 def projects(root, origin, project='', prefix='', offset=0):
@@ -113,7 +145,7 @@ def _prefer_local(root, record, seconds):
 def _queue(root, record, local_seconds=None):
     key = fingerprint(record)
     path = folder(root) / (key + '.json')
-    if os.path.lexists(path):
+    if os.path.lexists(path) or os.path.lexists(_archive(root) / path.name):
         previous = read(root, key)[2]
         if previous['status'] == 'unknown':
             return dict(job=key, status='unknown', reason='outcome_unconfirmed', replay_blocked=True, launch=False)
@@ -123,8 +155,12 @@ def _queue(root, record, local_seconds=None):
     permission(root, record)
     records = list(folder(root).glob('*.json'))
     active = 0
+    terminal = []
     for prior in records:
         previous = decode(fleet._read(prior, private=True))
+        if (previous['status'] in ('done', 'applied', 'failed', 'blocked') and previous.get('job') == prior.stem
+                and SHA.fullmatch(prior.stem) and type(previous.get('finished')) is int):
+            terminal.append((previous['finished'], prior))
         active += previous['status'] in ('queued', 'running')
         # A new grant changes the exact job ID. It does not settle the old handoff.
         if previous['status'] == 'unknown' and all(previous.get(field) == record.get(field)
@@ -134,8 +170,8 @@ def _queue(root, record, local_seconds=None):
                         replay_blocked=True, launch=False)
     if local_seconds is not None and _prefer_local(root, record, local_seconds):
         return dict(status='local', launch=False, reason='short_or_no_speedup', submitted=False)
-    require(len(records) < 1024, 'job quota')
     require(active < 8, 'queue full')
+    _rotate(root, records, terminal)
     fleet._publish(path, None, dict(record, job=key, status='queued', created=time.time_ns()))
     return dict(job=key, status='queued', launch=True)
 
@@ -268,9 +304,32 @@ def reply(root, origin, job, answer):
         return submitted
 
 
+def _recover(root, record):
+    permission(root, record)
+    if record['project']:
+        from hermes_compute.projects import project_dispatch
+        output = project_dispatch.recover(root, record)
+    else:
+        device, revision, model = record['grant']
+        key = digest(json.dumps([record['origin'], revision, model, record['task']]).encode())
+        row = decode(fleet._read(root / 'model-jobs' / (key + '.json'), private=True))
+        require(row['status'] == 'done' and row['id'] == key and row['model'] == model
+                and row['device'] == device and digest(model_task.answer_text(row['answer']).encode()) == row['sha256'],
+                'invalid model receipt')
+        output = dict(answer=row['answer'], model=model, device=device)
+    permission(root, record)
+    return dict(status='recovered', job=record['job'], replay_blocked=True, read_only=True, **output)
+
+
 def result(root, origin, job):
     record = read(root, job)[2]
     require(record['origin'] == origin, 'not your result')
+    if record['status'] in ('unknown', 'running'):
+        try:
+            return _recover(root, record)
+        except (KeyError, TypeError, ValueError, OSError, EOFError, subprocess.TimeoutExpired):
+            # Missing, stale, unauthorized or incomplete evidence never permits another send.
+            pass
     if record['status'] == 'unknown':
         # A reauthorized chat may learn only that replay is unsafe, not old project details.
         grant(root, origin)
@@ -302,6 +361,7 @@ def result(root, origin, job):
 def merge(root, origin, job, digest):
     from hermes_compute.projects import project_dispatch
     with lock(root):
+        require(read(root, job)[2]['status'] in ('done', 'applied'), 'not an applicable result')
         current = result(root, origin, job)
         require(current.get('files') and current.get('digest') == digest, 'review exact edits first')
         if current['status'] == 'applied':

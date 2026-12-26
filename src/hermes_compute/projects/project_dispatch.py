@@ -34,7 +34,7 @@ def projects(root, origin, project='', prefix='', offset=0):
     results = []
     for name, rule in policy(root).items():
         if ((project and name != project) or not d.RECIPE.fullmatch(name) or rule['model'] != model
-                or rule['devices'].get(dev['id']) != model_task.binding(dev)):
+                or not model_task.matches_binding(dev, rule['devices'].get(dev['id']))):
             continue
         row = dict(project=name, files=rule['include'])
         if 'repository' in rule:
@@ -145,7 +145,7 @@ def eligible_devices(root, job, registry):
     rule = permission(root, job)
     reserved = d.reserved_devices(root, registry)
     return {k: dev for k, dev in registry.items() if k not in reserved
-            and rule['devices'].get(k) == model_task.binding(dev) and compute.device_state(dev) == 'active'
+            and model_task.matches_binding(dev, rule['devices'].get(k)) and compute.device_state(dev) == 'active'
             and not any(route.get('local') for route in dev['routes'])
             and profiles.permissions(dev.get('profile', {})).get('compute') is True}
 
@@ -200,6 +200,73 @@ def _events(events, job):
             continue
         return False
     return True
+
+
+def _checkpoint(path, handoff, data):
+    proof = dict(handoff=handoff, data=data, digest=wire.signature([handoff, data]))
+    compute.durable(path, json.dumps(proof, ensure_ascii=False).encode())
+
+
+def recover(root, job):
+    """Read an existing report only. Never run the agent or authorize applying recovered edits."""
+    from hermes_compute.controller import compute_jobs as jobs
+    base = jobs.folder(root) / job['job']
+    handoff = decode(fleet._read(base.with_suffix('.handoff'), private=True))
+    key, route = handoff['device'], handoff['route']
+    if job['status'] == 'running' and model_task.running(root, key):
+        raise ValueError('active attempt')
+    stamp = dict(attempt=handoff['attempt'], snapshot=job['snapshot'])
+    require(handoff['job'] == job['job'] and handoff['snapshot'] == job['snapshot']
+            and handoff['task'] == digest(job['task'].encode()), 'different handoff')
+    path, cleaned = base.with_suffix('.receipt'), base.with_suffix('.clean')
+    data = None
+    if os.path.lexists(path):
+        saved = decode(fleet._read(path, private=True))
+        data = saved['data']
+        require(saved['handoff'] == handoff and wire.signature([handoff, data]) == saved['digest'], 'bad checkpoint')
+    if not os.path.lexists(cleaned):
+        try:
+            with ExitStack() as stack:
+                with fleet.transaction(root) as cfg:
+                    registry = d.devices(cfg)
+                    dev = eligible_devices(root, job, registry)[key]
+                    require(compute.available_route(dev) == route and not model_task.running(root, key), 'not idle')
+                    model_task.acquire(stack, root, dev, registry)
+                with compute.connect(dev, route, time.monotonic() + 10) as (writer, reader, _):
+                    jobs.permission(root, job)
+                    send(writer, op='project-recover', owner=dev['owner'], project=job['project'],
+                         model=job['grant'][2], task=handoff['task'], **stamp)
+                    frame = worker_reply(reader, bound=524288)
+                    report = frame['report']
+                    sig = wire.signature(report)
+                    require(frame == dict(kind='project-result', digest=sig, report=report)
+                            and all(report[k] == handoff[k] for k in ('attempt', 'snapshot', 'task'))
+                            and report['model'] == job['grant'][2] and type(report['calls']) is int
+                            and 1 <= report['calls'] <= 32 and not report.get('question'), 'wrong report')
+                    model_task.answer_text(report['answer'])
+                    require(eligible_devices(root, job, d.devices(d.load(root / 'devices.json'))).get(key) == dev,
+                            'changed executor')
+                    jobs.permission(root, job)
+                    if data is None:
+                        recovered = dict(answer=report['answer'], model=report['model'], device=key,
+                                         receipt=sig, report=report, **stamp)
+                        _checkpoint(path, handoff, recovered)
+                        data = recovered
+                    require(data['receipt'] == sig, 'different report')
+                    send(writer, kind='saved', digest=sig, **stamp)
+                    proof = worker_reply(reader, bound=1024)
+                    require(proof == dict(kind='clean', digest=sig, **stamp), 'unconfirmed cleanup')
+                    compute.save(cleaned, proof)
+        except (OSError, EOFError, KeyError, ValueError):
+            if data is None or not path.exists():
+                raise
+    if data is None:
+        raise ValueError('missing receipt')
+    require(data['device'] == key and data['model'] == job['grant'][2]
+            and not data.get('question') and all(data[k] == stamp[k] for k in stamp), 'wrong receipt')
+    clean = os.path.lexists(cleaned) and decode(fleet._read(cleaned, private=True)) == dict(
+        kind='clean', digest=data['receipt'], **stamp)
+    return dict(answer=model_task.answer_text(data['answer']), device=key, model=data['model'], clean=clean)
 
 
 def execute(root, job, *, sync_device=None):
@@ -264,6 +331,10 @@ def execute(root, job, *, sync_device=None):
             from hermes_compute.repository import repo_view
             spec=dict(rule,include=sorted(files.hashes)) if whole else rule
             view = stack.enter_context(repo_view.attempt(root, spec, attempt, files, job['base_commit']))
+        if not sync_device:
+            base = folder(root) / job['job']
+            handoff = dict(job=job['job'], device=key, route=route, task=digest(job['task'].encode()), **stamp)
+            compute.save(base.with_suffix('.handoff'), handoff)
         with compute.connect(dev, route, time.monotonic() + (900 if whole else 20 if sync_device else 205)) as (writer, reader, _):
             if whole:
                 receipt,names,details=source_channel.controller(writer,reader,guard,view,rule,job,files,dev,stamp)
@@ -323,9 +394,11 @@ def execute(root, job, *, sync_device=None):
                         question=report.get('question'), **details,
                         transferred=transferred, changed_inputs=len(names),
                         history_samples=len(history.get(key, [])[:5]), receipt=sig, **stamp)
-            compute.durable(folder(root) / (job['job'] + '.receipt'), json.dumps(data, ensure_ascii=False).encode())
+            _checkpoint(base.with_suffix('.receipt'), handoff, data)
             send(writer, kind='saved', digest=sig, **stamp)
-            require(worker_reply(reader, bound=1024) == dict(kind='clean', digest=sig, **stamp), 'cleanup not confirmed')
+            proof = worker_reply(reader, bound=1024)
+            require(proof == dict(kind='clean', digest=sig, **stamp), 'cleanup not confirmed')
+            compute.save(base.with_suffix('.clean'), proof)
         if not whole and 'directories' not in rule and (not virtual or details['mode'] == 'local'):
             activate(root, job['project'], rule, job['origin'], key)
         return dict(data, clean=True)
